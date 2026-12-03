@@ -1,0 +1,228 @@
+---
+title: "Your Test Fails Once Every Few Weeks and You Can't Reproduce It. Swift's Random Numbers Can't Be Seeded."
+description: "shuffled(), randomElement() and Int.random(in:) all use SystemRandomNumberGenerator, which can't be seeded, so a test that touches randomness fails at random and never the same way twice. Here's how to inject a RandomNumberGenerator, write a tiny seeded generator, log the seed on failure, and test the properties that actually matter."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Swift", "Testing", "Swift Testing", "Randomness", "iOS Development"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1542027953342-020384de63a0?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A pair of dice resting on a table"
+---
+
+{/*
+SEO keywords: Swift seeded random number generator, SystemRandomNumberGenerator seed,
+shuffled using generator Swift, flaky test random Swift, RandomNumberGenerator protocol,
+SplitMix64 Swift, reproducible random tests iOS, Int.random using, randomElement using,
+deterministic shuffle unit test Swift Testing
+Internal linking plan: set-dictionary-iteration-order-hash-seed-swift (another hidden randomness),
+swift-sorted-is-not-a-stable-sort (order you didn't ask for),
+swift-testing-framework-xctest-migration-guide (Swift Testing basics),
+tdd-swiftui-observable-viewmodel-red-green-refactor (testable view models),
+course /learn/debugging-with-ai
+No app mention this time.
+*/}
+
+The test had passed about four hundred times in a row. Then, on a Thursday, CI went red on a pull request that only changed a localized string.
+
+I re-ran it. Green. I ran it locally fifty times in a loop. Green, fifty times. I shrugged, merged, and two weeks later it failed again on someone else's branch, and this time I actually read it. **The test was checking a shuffle. And there was no way on earth to make that shuffle happen again.**
+
+---
+
+## The Test That Was Wrong 4% of the Time
+
+Here's a trimmed version of the code. A flashcard app shuffles the deck at the start of each study session.
+
+```swift
+struct StudySession {
+    private(set) var cards: [String]
+
+    init(deck: [String]) {
+        cards = deck.shuffled()
+    }
+}
+```
+
+And here's the test someone (fine, me) wrote to prove the shuffle happens:
+
+```swift
+import Testing
+
+@Test func sessionShufflesTheDeck() {
+    let deck = ["hola", "adiós", "gracias", "perdón"]
+    let session = StudySession(deck: deck)
+    #expect(session.cards != deck)
+}
+```
+
+Spot the problem? A fair shuffle of four cards has 24 possible orders, and **one of them is the original order**. So this test fails, by design, about 4.2% of the time. Run your suite twenty-five times a week and it's red roughly once a week. It's not flaky. It's correct about randomness and wrong about what it's asserting.
+
+That bug is easy to fix once you see it. The bigger problem is that I couldn't see it. When it failed I got `["hola", "adiós", "gracias", "perdón"]` in the log, hit re-run, and the evidence evaporated.
+
+---
+
+## Why You Can't Just Seed It
+
+Every random API in the standard library, `shuffled()`, `randomElement()`, `Int.random(in:)`, `Bool.random()`, quietly uses `SystemRandomNumberGenerator`. That generator pulls from the operating system's cryptographically secure source. That's a great default. Nobody's guessing your shuffle and nobody's guessing your session tokens.
+
+It also has **no seed**. There's no `srand(42)`, no `Random(seed:)`, nothing. The standard library doesn't ship a seedable generator at all. If you come from Python or Kotlin, this feels like a missing feature. It's actually a design choice: the default is safe, and reproducibility is something you opt into.
+
+The good news is that the opt-in is already there. Every one of those APIs has a twin that takes a generator:
+
+```swift
+var rng = SystemRandomNumberGenerator()
+let a = deck.shuffled(using: &rng)
+let b = deck.randomElement(using: &rng)
+let c = Int.random(in: 1...6, using: &rng)
+```
+
+Pass a generator you control, and the randomness becomes something you can replay. You just need a generator you control.
+
+---
+
+## A Seeded Generator in a Dozen Lines
+
+`RandomNumberGenerator` has exactly one requirement: return a `UInt64`. Here's SplitMix64, a small, well-known, non-cryptographic generator that's perfectly good for tests and games:
+
+```swift
+struct SplitMix64: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+```
+
+Same seed, same sequence, every time, on every machine. **Don't use it for anything security-related.** It's a dice roller, not a lock.
+
+If you're already importing GameplayKit, `GKMersenneTwisterRandomSource(seed:)` is seedable too, but it doesn't conform to `RandomNumberGenerator`, so you'd need a wrapper anyway. A dozen lines of your own code is less ceremony than a framework import.
+
+---
+
+## Injecting the Generator Without Making a Mess
+
+The tempting move is to add `inout some RandomNumberGenerator` to every function that touches randomness. That works for pure functions and gets ugly fast for anything that lives longer than one call, like a view model.
+
+I use a tiny type-erased wrapper so a model can own its generator:
+
+```swift
+struct AnyRandomNumberGenerator: RandomNumberGenerator {
+    private var base: any RandomNumberGenerator
+
+    init(_ base: some RandomNumberGenerator) { self.base = base }
+
+    mutating func next() -> UInt64 { base.next() }
+}
+
+struct StudySession {
+    private(set) var cards: [String]
+    private var rng: AnyRandomNumberGenerator
+
+    init(
+        deck: [String],
+        rng: some RandomNumberGenerator = SystemRandomNumberGenerator()
+    ) {
+        self.rng = AnyRandomNumberGenerator(rng)
+        cards = deck.shuffled(using: &self.rng)
+    }
+
+    mutating func drawBonusCard(from pool: [String]) -> String? {
+        pool.randomElement(using: &rng)
+    }
+}
+```
+
+Production code doesn't change at all: `StudySession(deck: deck)` still uses the system generator. Tests pass a `SplitMix64`. It's the same move as injecting a clock or a network client. **Randomness is a dependency.** It's just one we forget, because it hides behind a method name that sounds harmless.
+
+---
+
+## Now Fix the Test, Properly
+
+With a seed in hand, the lazy fix is to pick one, look at the output, and hardcode it:
+
+```swift
+@Test func sessionShufflesDeterministically() {
+    let session = StudySession(deck: deck, rng: SplitMix64(seed: 42))
+    #expect(session.cards == ["perdón", "hola", "gracias", "adiós"]) // whatever 42 gives you
+}
+```
+
+I'd avoid that as your main test. The standard library doesn't promise that `shuffled(using:)` will consume a generator the same way in every future Swift release. A toolchain update could change the expected array while your code stays perfectly correct. Golden values like that are fine for snapshot-style tests you're willing to re-baseline. They're a poor way to say "this works."
+
+What actually matters about a shuffle? **Nothing is lost, nothing is duplicated, and across many runs the order isn't stuck.** Test those, over a bunch of seeds:
+
+```swift
+let deck = ["hola", "adiós", "gracias", "perdón"]
+
+@Test(arguments: 0..<200 as Range<UInt64>)
+func shuffleKeepsEveryCard(seed: UInt64) {
+    let session = StudySession(deck: deck, rng: SplitMix64(seed: seed))
+    #expect(session.cards.sorted() == deck.sorted(), "seed \(seed)")
+}
+
+@Test func shuffleActuallyMovesThings() {
+    let orders = Set((0..<200 as Range<UInt64>).map {
+        StudySession(deck: deck, rng: SplitMix64(seed: $0)).cards
+    })
+    // 200 shuffles of 4 cards should hit most of the 24 orders.
+    #expect(orders.count > 20)
+}
+```
+
+These are fully deterministic. If one fails, the message tells you which seed, and that seed fails every single time you run it. That's the whole point. A failure you can replay is a bug report. A failure you can't is a ghost story.
+
+---
+
+## Keep Some Real Randomness, Just Log the Seed
+
+Fixed seeds have one weakness: they only ever explore the same 200 corners. Sometimes you want a test that roams, like a fuzz-ish check over a parser or a layout engine.
+
+You can have both. Generate a fresh seed per run, and make sure it ends up in the failure. Here `encode` and `decode` stand in for whatever pair of functions you're round-tripping:
+
+```swift
+@Test func randomizedRoundTrip() {
+    let seed = UInt64.random(in: .min ... .max)
+    var rng = SplitMix64(seed: seed)
+
+    for _ in 0..<500 {
+        let input = (0..<Int.random(in: 0...20, using: &rng))
+            .map { _ in Character(UnicodeScalar(UInt8.random(in: 32...126, using: &rng))) }
+        let text = String(input)
+        #expect(decode(encode(text)) == text, "seed \(seed), input \(text.debugDescription)")
+    }
+}
+```
+
+When CI goes red, you copy the seed from the log into `SplitMix64(seed:)`, and the "can't reproduce" ticket closes itself. This is the single habit that would have saved my Thursday.
+
+---
+
+## Other Places Randomness Hides
+
+Once you start looking, the uninjected generator turns up everywhere:
+
+- **"Random tip of the day"** pickers that loop `while tip == yesterday`. With one tip in the list, that's an infinite loop, and you'll only find it with a seeded test that tries tiny pools.
+- **Retry jitter.** Exponential backoff with `Double.random(in: 0...1)` is great in production and untestable without injection.
+- **A/B bucket assignment.** If it's random per launch and not derived from a stable ID, users flip between variants. That's a product bug, not a test bug.
+- **`Set` and `Dictionary` order**, which is [randomly seeded per process](/blog/set-dictionary-iteration-order-hash-seed-swift). You can't inject that one, so don't depend on it. And [`sorted()` isn't stable either](/blog/swift-sorted-is-not-a-stable-sort), so equal elements can surprise you too.
+
+A quick grep finds most of the first three:
+
+```bash
+grep -rnE "\.(shuffled|shuffle|randomElement)\(\)|\.random\(in:" --include=*.swift Sources/ | grep -v "using:"
+```
+
+Every line that comes back is a spot your tests can't steer.
+
+---
+
+## The Short Version
+
+If you're moving tests over to Swift Testing anyway, the [migration guide](/blog/swift-testing-framework-xctest-migration-guide) covers the parameterized `arguments:` syntax used above. Injecting the generator is the same muscle as making a [view model testable from the first red test](/blog/tdd-swiftui-observable-viewmodel-red-green-refactor). And when a failure has already escaped and you're staring at a log that won't repeat, the [debugging with AI lesson](/learn/debugging-with-ai) has a decent playbook for narrowing it down.
+
+My `#expect(session.cards != deck)` test wasn't flaky. It was a coin flip I'd written down as a fact. **Treat randomness like the clock and the network: inject it, seed it in tests, print the seed when things break.** Your CI will stop going red on string changes, and the next time it does, you'll know why on the first run.
