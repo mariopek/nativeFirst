@@ -1,0 +1,213 @@
+---
+title: "Your API Returns Fresh JSON. URLSession Shows Yesterday's. The Server Never Said Not to Cache It."
+description: "URLSession's default URLCache can serve a stale GET response without touching the network when your API sends Last-Modified but no Cache-Control. Here's how heuristic HTTP caching works, how to prove it with URLSessionTaskMetrics, and how to fix it on the server and in Swift."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Swift", "URLSession", "Networking", "Caching", "iOS Development"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1478940020726-e9e191651f1a?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A stack of old printed newspapers"
+---
+
+{/*
+SEO keywords: URLSession stale data, URLCache stale JSON, URLSession caching GET request,
+heuristic freshness Last-Modified, URLSession returns old response, Cache-Control no-cache iOS,
+reloadIgnoringLocalCacheData, URLSessionTaskMetrics resourceFetchType localCache,
+willCacheResponse URLSessionDataDelegate, disable URLCache Swift
+Internal linking plan: custom-networking-layer-swift-urlsession-async-await (the networking layer this lives in),
+asyncimage-caching-swiftui-scroll-performance (URLCache vs your own image cache),
+nscache-not-a-dictionary-with-a-limit (another cache with surprising rules),
+swift-networking-retry-token-refresh-request-deduplication (the other half of a sane client),
+course /learn/debugging-with-ai
+No app mention this time.
+*/}
+
+The bug report said: "I changed my display name on the website. The app still shows the old one. I've pulled to refresh eleven times."
+
+Eleven. They counted. I opened Proxyman, pulled to refresh in the simulator, and watched exactly zero requests go out. **The app was refreshing, but nothing was going to the server.** URLSession was answering from its own cache, and the server had never told it not to.
+
+---
+
+## Nobody Wrote Any Caching Code
+
+That's what made it confusing. There was no cache layer in the app. No `NSCache`, no Core Data mirror, nothing. Just this, the most boring networking code in the world:
+
+```swift
+struct ProfileAPI {
+    let baseURL: URL
+    var session: URLSession = .shared
+
+    func fetchProfile() async throws -> Profile {
+        let url = baseURL.appending(path: "me")
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(Profile.self, from: data)
+    }
+}
+```
+
+Here's what people forget: `URLSession.shared` comes with a `URLCache`. So does every session you make from `URLSessionConfiguration.default`. It sits between your code and the network and follows HTTP caching rules. It's like a polite receptionist who's been told "if someone asks for something we already have, hand it over and don't bother the boss."
+
+The problem is the receptionist reads the rules more literally than you'd expect.
+
+---
+
+## Heuristic Freshness, or: The Server Said Nothing, So the Cache Guessed
+
+HTTP caching runs on headers. If a response says `Cache-Control: no-store`, nothing gets cached. If it says `max-age=60`, it's fresh for a minute. Those cases are easy.
+
+The interesting case is when the response says **nothing at all about caching** but does include a `Last-Modified` date. The HTTP spec (RFC 9111, and RFC 7234 before it) lets a cache work out a freshness lifetime on its own. The rule of thumb in the spec is 10% of the time since the resource was last modified.
+
+So if your profile endpoint returns:
+
+```
+HTTP/1.1 200 OK
+Content-Type: application/json
+Last-Modified: Mon, 02 Nov 2026 09:00:00 GMT
+```
+
+and it's now a month later, a cache is allowed to treat that response as fresh for roughly three days. **Three days of "I already have that, here you go."** No request, no revalidation. Your pull-to-refresh calls `data(from:)`, gets bytes back in a millisecond, and decodes last week's display name with full confidence.
+
+That was my bug. The backend framework stamped `Last-Modified` onto every JSON response from the row's `updated_at` column. Nobody asked it to. Nobody set `Cache-Control`. The profile hadn't changed in weeks until the user edited it on the web, so the cached copy had a nice long heuristic lifetime ahead of it.
+
+I won't pretend I know every detail of how Apple's cache computes freshness internally. It isn't documented down to the formula. What I can tell you is what I saw: no request on the wire, a stale body, and the problem gone the moment the server sent `Cache-Control: no-cache`. That's enough to act on.
+
+---
+
+## Prove It Before You Fix It
+
+"It's the cache" is the networking version of "it's DNS." It's right often enough to be dangerous, so check before you blame it. You don't need a proxy for this. `URLSessionTaskMetrics` tells you where every response came from.
+
+```swift
+final class CacheSpy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    didFinishCollecting metrics: URLSessionTaskMetrics) {
+        for transaction in metrics.transactionMetrics {
+            let source: String
+            switch transaction.resourceFetchType {
+            case .localCache:   source = "LOCAL CACHE (no network)"
+            case .networkLoad:  source = "network"
+            case .serverPush:   source = "server push"
+            case .unknown:      source = "unknown"
+            @unknown default:   source = "new case"
+            }
+            print("[\(source)] \(transaction.request.url?.absoluteString ?? "?")")
+        }
+    }
+}
+
+// Debug builds only:
+let spy = CacheSpy()
+let (data, _) = try await URLSession.shared.data(from: url, delegate: spy)
+```
+
+If you see `LOCAL CACHE` on a pull-to-refresh, you've found it. While you're there, print the response's `allHeaderFields` and look for `Last-Modified` or `ETag` without a `Cache-Control` next to them. That combination is the giveaway.
+
+I didn't have this the first time, so I lost an hour on the decoder, the view model and a `@State` I was sure was stale. **The view model was fine. The network never happened.**
+
+---
+
+## Fix It Where It Belongs: The Server
+
+The real fix is a server that says what it means. For user-specific API responses that should always be current, send:
+
+```
+Cache-Control: no-cache
+```
+
+Despite the name, `no-cache` doesn't mean "don't store." It means "you may store this, but check with me before reusing it." With an `ETag` or `Last-Modified` around, that check is a cheap conditional request. The server can answer `304 Not Modified` with no body, and URLSession hands your code the cached body as a regular `200`. You get fresh data and keep most of the bandwidth savings.
+
+If the data is sensitive or truly one-shot (tokens, payment status, anything personal you don't want on disk), use `Cache-Control: no-store` and nothing gets written at all.
+
+And if some endpoint can be cached, like a country list or a feature-flag payload that changes weekly, give it an honest `max-age`. Caching on purpose is great. Caching by accident is the bug.
+
+---
+
+## Fix It in the App Too (Because the Server Won't Change by Friday)
+
+You probably don't control the backend's release schedule. Here are the client-side options, from most targeted to bluntest.
+
+**Per request, for the endpoints that must be fresh:**
+
+```swift
+var request = URLRequest(url: baseURL.appending(path: "me"))
+request.cachePolicy = .reloadIgnoringLocalCacheData
+let (data, response) = try await session.data(for: request)
+```
+
+This skips the cached copy for this request and goes to the network. The response can still be stored afterward, which is harmless. I'd use this for pull-to-refresh specifically: a user who pulls is telling you, in body language, that they don't trust what's on screen.
+
+**Per session, for an API client that should never cache:**
+
+```swift
+let config = URLSessionConfiguration.default
+config.urlCache = nil
+config.requestCachePolicy = .reloadIgnoringLocalCacheData
+let apiSession = URLSession(configuration: config)
+```
+
+This is what I ended up doing for the JSON API. Images and static assets go through a different session that keeps its cache, because there the cache is doing exactly what you want. One session per kind of traffic is a good habit anyway. It also keeps your JSON from pushing image data out of a shared cache.
+
+**Per response, if you want control without giving the cache up:**
+
+```swift
+final class APIDelegate: NSObject, URLSessionDataDelegate {
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    willCacheResponse proposedResponse: CachedURLResponse) async -> CachedURLResponse? {
+        guard let http = proposedResponse.response as? HTTPURLResponse else {
+            return proposedResponse
+        }
+        // Only cache responses that explicitly asked to be cached.
+        let explicit = http.value(forHTTPHeaderField: "Cache-Control") != nil
+        return explicit ? proposedResponse : nil
+    }
+}
+```
+
+Returning `nil` keeps that response out of the cache. This rule ("no explicit caching instructions, no caching") is the opposite of the heuristic default, and for an API client it's usually the right one.
+
+One caveat: this callback is a data-task delegate method, so it belongs on the session's delegate. If your code uses the async `data(from:delegate:)` convenience with a per-task delegate, test that your delegate actually gets called before you rely on it.
+
+---
+
+## Write the Test That Would Have Caught It
+
+You can't easily unit-test CFNetwork's freshness math, and you shouldn't try. Test your decision instead: that the endpoints you care about ask for fresh data.
+
+```swift
+import Testing
+import Foundation
+
+struct ProfileRequestTests {
+    @Test func refreshBypassesLocalCache() throws {
+        let api = ProfileAPI(baseURL: URL(string: "https://api.example.com")!)
+        let request = api.makeProfileRequest(forceRefresh: true)
+        #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
+    @Test func apiSessionHasNoCache() {
+        let session = URLSession(configuration: .apiDefault)
+        #expect(session.configuration.urlCache == nil)
+    }
+}
+```
+
+That assumes you pulled request-building into a `makeProfileRequest(forceRefresh:)` method and the config into a `URLSessionConfiguration.apiDefault` extension. You should do both anyway, because a request builder you can inspect is easier to test than a request hidden inside a `data(from:)` call. It's the same seam I lean on in [building a custom networking layer with async/await](/blog/custom-networking-layer-swift-urlsession-async-await).
+
+---
+
+## The Checklist I Run Now
+
+- **For every JSON endpoint, look at the actual response headers.** `Last-Modified` or `ETag` with no `Cache-Control` means the cache is allowed to guess.
+- **Ask backend for `Cache-Control: no-cache`** on user-specific data and `no-store` on sensitive data.
+- **Make pull-to-refresh use `.reloadIgnoringLocalCacheData`.** Always.
+- **Split sessions:** a no-cache session for the API, a caching session for images and static files.
+- **Keep a `CacheSpy` in debug builds.** When something looks stale, it settles the question in one line of console output.
+
+Caches with surprising rules are a recurring theme around here. [`NSCache` isn't a dictionary with a limit](/blog/nscache-not-a-dictionary-with-a-limit), [`AsyncImage` doesn't cache the thing you think it caches](/blog/asyncimage-caching-swiftui-scroll-performance), and once fresh data is flowing you'll want [retries and request deduplication](/blog/swift-networking-retry-token-refresh-request-deduplication) that don't fight your cache policy. If you want a method for "the data is wrong and I don't know which layer is lying," the [debugging with AI lesson](/learn/debugging-with-ai) walks through narrowing it down layer by layer.
+
+The user who pulled to refresh eleven times was right every time. The app just wasn't asking.
