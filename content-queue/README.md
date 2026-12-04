@@ -30,6 +30,13 @@ for any reason, the post is put back in the queue rather than lost.
 The scheduled tasks (`daily-blog`, `daily-blog-catchup`) fall back to this
 queue when research or writing fails. **Aim for 3+ posts in here at all times.**
 
+Keep a **lane mix** in here. The blog runs three lanes (`CLAUDE.md` → "Blog Topic
+Scope"): Apple craft, AI, and the app spotlight. Everything currently queued is
+Apple-lane, so the next ones you write should be AI-lane — an evergreen piece
+about agent design, prompt/context engineering, model trade-offs, running local
+models on Apple silicon, API cost mechanics. Set the lane tag first, as usual.
+Never queue an app spotlight: those are cadence-driven, not fallback material.
+
 Good queue candidates are *evergreen* — a post about a technique, a comparison,
 or a lesson learned holds for weeks. Avoid queuing anything tied to "this week's
 news", because it goes stale sitting here. If a queued post does reference dated

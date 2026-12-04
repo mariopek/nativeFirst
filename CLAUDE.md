@@ -1,5 +1,80 @@
 # NativeFirst Project Guidelines
 
+## Blog Topic Scope
+
+The blog is not an iOS-only blog. It runs **three lanes**, and the daily post
+belongs to exactly one of them. Run `scripts/blog-topic-plan.sh` before picking
+a topic — it reads the published posts and tells you which lane is due today.
+
+**A post's FIRST tag declares its lane.** That's how the cadence is tracked, so
+get it right.
+
+### Lane 1 — Apple craft (~45% of posts)
+iOS, Swift, SwiftUI, Xcode, Apple SDKs and betas, WWDC, Swift Evolution,
+performance, testing, debugging. The bread and butter: a real problem, a real
+fix, code you can paste. First tag: `iOS Development`, `Swift`, `SwiftUI`,
+`Apple`, `Xcode`, or similar.
+
+### Lane 2 — AI, for real (~45% of posts)
+Anything genuinely interesting happening in AI, whether or not it touches iOS:
+
+- **Anthropic** — Claude model releases, the API, Claude Code, agent SDKs, MCP,
+  pricing and limits, published research worth reading.
+- **OpenAI, Google, AWS, Meta, Mistral, the open-weight crowd** — model
+  launches, benchmarks that actually mean something, developer platforms
+  (Bedrock, Vertex, Azure AI), the quiet API changes nobody announces loudly.
+- **Agents and tooling** — MCP servers, coding agents, evals, prompt and context
+  engineering, RAG when it's warranted, local models on Apple silicon.
+- **The industry itself** — pricing wars, capability jumps, what a deal or an
+  acquisition means for people who ship software, licensing and open-weights
+  fights, the gap between the demo and Tuesday morning.
+
+First tag: `AI`, `Anthropic`, `Claude`, `OpenAI`, `Google AI`, `AWS`, `LLM`,
+`AI Industry`, `AI Coding Tools`, `Agents`, `MCP`.
+
+Rules for this lane:
+- **There has to be a "so what" for someone who builds software.** A model got
+  released — fine, but what changes in your work on Monday? That's the post.
+- An iOS angle is welcome, not required. A post purely about Claude's context
+  window, AWS Bedrock pricing, or how an agent loop actually fails is on-brand.
+- Test claims where you can. If you can't, say "on paper" instead of pretending
+  you benchmarked it. Honest beats impressive.
+- Skip the horse-race gossip with no substance, the doom essays, the
+  "AI will replace us all" takes, and anything resembling investment advice.
+  No leaderboard screenshots passed off as analysis.
+
+### Lane 3 — App spotlight (one post every ~2 weeks)
+Roughly every 14 days, write about one of our own apps: **ThinkBud** (study app,
+iOS/iPadOS/macOS → `/apps/thinkbud`), **PromptKit** (AI prompt manager, iOS →
+`/apps/promptkit`), **RoleBud** (AI CV generator + interview coach, iOS/macOS →
+`/apps/rolebud`), **Invoize** (macOS invoicing → `/apps/invoize`).
+Renovise has no page — don't link it.
+
+`scripts/blog-topic-plan.sh` tells you when one is due and which app is least
+recently covered. First tag: `App Spotlight`. Second tag: the app's name.
+
+How to write one so it doesn't read like an ad:
+- **Lead with the problem, not the app.** The reader's problem. The app shows up
+  as the thing that solved it, two or three paragraphs in.
+- **It's a build story, not a feature list.** One real feature, why it exists,
+  what shipping it taught you, what you got wrong first. A screenshot beats a
+  bullet list every time.
+- Be upfront that it's ours. "I built this" is honest and disarming; pretending
+  to be a neutral reviewer is not.
+- Technical substance stays. These readers are developers — tell them how the
+  FSRS scheduling works, how the ATS scoring is weighted, why the invoice PDF
+  renderer got rewritten. That's the interesting part.
+- **One call to action, at the end, one line.** No banners, no "limited time",
+  no three CTAs. A link to the app page and an App Store link is plenty.
+- 900–1,400 words. Same voice as every other post — relaxed, first person, dry.
+- **At most one of these every two weeks.** If the plan script says it isn't due,
+  it isn't due.
+
+### Casual app mentions (any lane)
+Roughly once a week, a normal post may mention one of the apps in passing when
+it genuinely fits the topic — one sentence, one link, no detour. Don't force it,
+and never in consecutive posts.
+
 ## Blog Writing Style
 
 When writing blog posts for NativeFirst, follow these tone and style rules:
@@ -50,3 +125,8 @@ When writing blog posts for NativeFirst, follow these tone and style rules:
 - **Blog images:** SVG format, stored in `/public/images/blog/`
 - **Blog posts:** MDX files in `/src/content/blog/`
 - **Blog frontmatter:** title, description, pubDate, tags, author ("Mario"), coverImage, coverImageAlt
+- **Tags must never contain `/`.** A slash breaks the `/blog/tag/[tag]` route and fails the whole
+  build. Write `"Async Await"`, not `"async/await"`.
+- **Blog helper scripts:** `scripts/blog-topic-plan.sh` (which lane is due today),
+  `scripts/blog-research.sh` (trending topics, Apple + AI sources), `scripts/blog-cover.sh`,
+  `scripts/blog-preflight.sh`, `scripts/blog-publish.sh`, `scripts/blog-from-queue.sh`.
