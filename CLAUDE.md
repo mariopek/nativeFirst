@@ -50,8 +50,11 @@ iOS/iPadOS/macOS → `/apps/thinkbud`), **PromptKit** (AI prompt manager, iOS �
 `/apps/rolebud`), **Invoize** (macOS invoicing → `/apps/invoize`).
 Renovise has no page — don't link it.
 
-`scripts/blog-topic-plan.sh` tells you when one is due and which app is least
-recently covered. First tag: `App Spotlight`. Second tag: the app's name.
+`scripts/blog-topic-plan.sh` tells you when one is due and which app to feature:
+it honors `scripts/blog-spotlight-next.txt` when an app is pinned there, and
+otherwise rotates to the least recently covered one. Take whichever it names.
+The pin expires by itself once that app's spotlight is published. First tag:
+`App Spotlight`. Second tag: the app's name.
 
 How to write one so it doesn't read like an ad:
 - **Lead with the problem, not the app.** The reader's problem. The app shows up

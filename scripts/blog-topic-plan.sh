@@ -9,6 +9,11 @@
 # A post's FIRST tag declares its lane. This script reads the published posts,
 # counts the recent mix, works out how long it's been since the last app
 # spotlight, and prints a recommendation. No network, never hangs, read-only.
+#
+# To pick the app for the NEXT spotlight by hand, put its name in
+# scripts/blog-spotlight-next.txt. The override expires by itself: once a
+# spotlight post featuring that app is published, the file is ignored and the
+# normal "least recently covered" rotation takes over again.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -95,11 +100,35 @@ order = sorted(APPS, key=lambda a: last_seen.get(a, '0000-00-00'))
 print('  app last featured: ' + ', '.join(
     '%s=%s' % (a, last_seen.get(a, 'never')) for a in APPS))
 
+# A manual override for the NEXT spotlight only. It expires on its own: once the
+# most recent spotlight post features that app, the file stops counting.
+pick, override = order[0], None
+try:
+    raw = open('scripts/blog-spotlight-next.txt', encoding='utf-8').read()
+    want = raw.split('#')[0].strip()
+    match = next((a for a in APPS if a.lower() == want.lower()), None)
+    if match:
+        spent = bool(last_spot and match.lower() in
+                     (last_spot['title'] + ' ' + ' '.join(last_spot['tags'])).lower())
+        if spent:
+            print('  override: %s — already used (last spotlight featured it), ignoring' % match)
+        else:
+            pick, override = match, match
+            print('  override: scripts/blog-spotlight-next.txt pins the next spotlight to %s' % match)
+    elif want:
+        print('  override: "%s" in scripts/blog-spotlight-next.txt is not a known app — ignoring' % want)
+except FileNotFoundError:
+    pass
+except Exception as e:
+    print('  override: could not read scripts/blog-spotlight-next.txt (%s) — ignoring' % e)
+
 print('\n  ---------------------------------------------------------------')
 if days >= 14:
     print('  >>> TODAY IS AN APP SPOTLIGHT DAY (%s).' %
           ('%d days since the last one' % days if days != 999 else 'there has never been one'))
-    print('  >>> Feature: %s  (least recently covered)' % order[0])
+    print('  >>> Feature: %s  (%s)' % (
+        pick, 'pinned by scripts/blog-spotlight-next.txt' if override
+        else 'least recently covered'))
     print('  >>> First tag MUST be "App Spotlight". See CLAUDE.md.')
 else:
     nxt = 14 - days
