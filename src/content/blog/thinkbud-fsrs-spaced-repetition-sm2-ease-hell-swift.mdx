@@ -1,0 +1,179 @@
+---
+title: "My Flashcard Scheduler Punished You for Answering 'Good.' So ThinkBud Got a Second One."
+description: "A build story from ThinkBud, our study app: why the SM-2 spaced repetition algorithm I shipped first slowly drags every card into 'ease hell', how FSRS models memory with stability and difficulty instead, the Swift code behind both, and how I migrated existing SwiftData + CloudKit flashcards without a migration pass."
+pubDate: 2026-12-05
+tags: ["App Spotlight", "ThinkBud", "Spaced Repetition", "Swift", "SwiftData"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1516384100354-0e0bbc0d2e00?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A fanned stack of blank cards next to four marker pens on a wooden desk"
+---
+
+{/*
+SEO keywords: FSRS Swift implementation, spaced repetition algorithm iOS, SM-2 vs FSRS, SM-2 ease hell,
+FSRS stability difficulty retrievability, flashcard scheduler SwiftData, migrate SM-2 to FSRS,
+spaced repetition app build story, ThinkBud flashcards, CloudKit SwiftData default values migration
+
+Internal links: /blog/thinkbud-i-was-failing-an-exam-on-a-tram,
+/blog/thinkbud-foundation-models-real-case-what-worked-what-didnt,
+/blog/userdefaults-bool-forkey-false-unset-register-defaults-swift,
+/blog/swiftdata-two-years-later-migration-test, course: /learn/vibe-code-native
+CTA (one, at the end): /apps/thinkbud + App Store
+*/}
+
+You know the card. "What is the powerhouse of the cell?" You've known the answer since you were twelve. You will know it on your deathbed. And yet there it is again, third time this month, sitting in your review queue ahead of the forty cards you actually can't remember.
+
+That's the most common way a flashcard app wastes your time. Not by showing you too little. By showing you **the wrong things too often**.
+
+An app that does a version of this has my name on it.
+
+---
+
+## Fair warning: this one's ours
+
+I built [ThinkBud](/blog/thinkbud-i-was-failing-an-exam-on-a-tram). It's our study app: you throw a link, a PDF, a photo of a textbook page or a recorded lecture at it, and it hands back a mind map, a summary, quizzes and a deck of flashcards. So this isn't a neutral review. It's a build story about one piece of it, the part that decides *when* you see each card again.
+
+That part is called a scheduler, and I've now written two of them. The first one had a flaw I didn't notice until I did the arithmetic.
+
+---
+
+## Scheduler one: SM-2, the 1987 classic
+
+When flashcard review first went into ThinkBud this spring, I reached for **SM-2**. Everybody does. It's the algorithm from SuperMemo, it's what Anki ran on for years, and it fits on a napkin:
+
+- First successful review: see it again in **1 day**.
+- Second: **6 days**.
+- After that: previous interval × the card's **ease factor**, which starts at 2.5.
+
+The ease factor moves after every review, based on a quality score from 0 to 5. Here's the whole thing, more or less as it sits in the app:
+
+```swift
+let q = rating.quality   // again = 0, hard = 1, good = 3, easy = 5
+
+let newEF = max(1.3, card.srsEaseFactor
+    + (0.1 - Double(5 - q) * (0.08 + Double(5 - q) * 0.02)))
+
+if q < 3 {
+    card.srsReviewCount = 0      // failed: start over
+    card.srsInterval = 1
+} else {
+    switch card.srsReviewCount {
+    case 0:  card.srsInterval = 1
+    case 1:  card.srsInterval = 6
+    default: card.srsInterval = max(1, (card.srsInterval * newEF).rounded())
+    }
+    card.srsReviewCount += 1
+}
+```
+
+Four buttons, one formula, done by lunch. I was pleased with myself.
+
+---
+
+## What I got wrong
+
+Plug the numbers in. That's all it takes, and I didn't do it soon enough.
+
+With my button mapping, **Good is quality 3**. Run 3 through the ease formula and you get `0.1 − 2 × (0.08 + 0.04)`, which is **−0.14**. Every time you answer "Good", the card's ease factor *drops*.
+
+Not "Hard." Not "Again." Good. The button you press when you knew the answer.
+
+Nine Goods in a row and the ease factor is pinned at the 1.3 floor. From then on the interval grows by 30% per review instead of 150%. The only button that raises ease is Easy, at +0.1 a press, so digging out takes a while. Meanwhile Hard, at quality 1, counts as a fail and sends the card back to day one.
+
+Anki people have a name for this: **ease hell**. Cards sink to the minimum ease and you review them forever. I had built a version where the entrance was the "Good" button.
+
+You can paper over it by remapping Good to quality 4, where the delta is zero. But that's the real lesson of SM-2: the ease factor is one number trying to do two jobs. It's supposed to describe how hard the card is *and* how well you remember it right now. Those aren't the same thing, and no remapping fixes that.
+
+---
+
+## Scheduler two: FSRS, which separates the two jobs
+
+**FSRS** (Free Spaced Repetition Scheduler) is the open-source algorithm Anki now ships as its modern option. It gives every card two numbers instead of one:
+
+- **Stability (S)**: how many days until your chance of recalling the card falls to 90%.
+- **Difficulty (D)**: how hard the card is, from 1 to 10.
+
+From those it computes a third on the fly, **retrievability (R)**: the probability you'd get it right *today*, given how long it's been.
+
+```swift
+let retrievability = pow(1 + elapsedDays / (9 * S), -1.0)
+```
+
+That's a power curve, not an exponential. Memory drops fast at first and then hangs on longer than you'd expect, which matches what the research on real review logs shows. At `elapsedDays == S` it comes out to exactly 0.9, which is the definition of stability doing its job.
+
+The scheduling question then becomes almost boring: *when will R hit my target?* For a 90% target, the answer is "in S days."
+
+```swift
+private func intervalFromStability(_ S: Double) -> Double {
+    let interval = (9 * S * (1 / requestRetention - 1)).rounded()
+    return min(maximumInterval, max(1, interval))
+}
+```
+
+The interesting part is how stability grows when you get a card right:
+
+```swift
+let factor = exp(w8) * (11 - D) * pow(S, -w9) * (exp((1 - R) * w10) - 1)
+let newStability = S * (1 + factor * hardPenalty * easyBonus)
+```
+
+Read it left to right and it's three opinions about memory:
+
+- `(11 - D)`: hard cards gain stability slowly.
+- `pow(S, -w9)`: the more stable a memory already is, the smaller the next relative jump.
+- `exp((1 - R) * w10) - 1`: **the closer you were to forgetting, the more a successful recall is worth.** Review a card a day after you learned it and you've proven nothing. Nail it after a month and the model takes that seriously.
+
+Notice what "Good" does here. It leaves difficulty exactly where it was and grows stability. Nobody gets punished for knowing the answer.
+
+The `w` values are 19 weights fitted on a very large pile of real Anki reviews. I ship the defaults. The first press on a new card just looks up a starting stability: roughly a day for Again or Hard, three days for Good, fifteen for Easy.
+
+---
+
+## Migrating cards without a migration
+
+Here's the part that was actually fiddly. ThinkBud stores cards in SwiftData and syncs them over CloudKit, and people already had decks with SM-2 history in them.
+
+CloudKit's rule for a SwiftData model is that **every non-optional property needs a default**. So the new fields went in like this:
+
+```swift
+var fsrsStability: Double = 0
+var fsrsDifficulty: Double = 0
+var fsrsState: Int = 0
+var fsrsInitialized: Bool = false
+```
+
+No schema version bump, no migration plan, none of the [drama I've had with SwiftData migrations before](/blog/swiftdata-two-years-later-migration-test). The old SM-2 fields stay put right beside them.
+
+I also didn't want a launch-time pass rewriting every card. That touches every card on every device you own and hands CloudKit a pile of writes to reconcile. So the conversion is **lazy**: the first time a card is reviewed under FSRS, it gets seeded from its SM-2 history.
+
+```swift
+func seedFromSM2IfNeeded(_ card: Flashcard) {
+    guard !card.fsrsInitialized, card.srsReviewCount > 0 else { return }
+
+    let factor = 9.0 * (1.0 / requestRetention - 1.0)
+    card.fsrsStability = max(1.0, card.srsInterval / factor)
+    card.fsrsDifficulty = clampDifficulty(11.0 - card.srsEaseFactor * 3.0)
+    card.fsrsState = State.review.rawValue
+    card.fsrsInitialized = true
+}
+```
+
+Stability is the interval formula run backwards: a card on a 20-day SM-2 interval starts with a stability of about 20. Difficulty is a straight line from the ease factor, so a fresh 2.5 lands at 3.5 and a card sitting at the 1.3 floor lands near 7. It's an approximation and I won't pretend otherwise. But the card keeps roughly the schedule it had, and the real math takes over from the next review.
+
+The switch itself is one string in `UserDefaults`, read through an enum that [falls back to SM-2 when the key was never set](/blog/userdefaults-bool-forkey-false-unset-register-defaults-swift). In the app it's a toggle under Settings → Study called **Smart Scheduling (FSRS)**. Opt-in, so nobody's deck gets rescheduled by an update they didn't ask for. Which also means SM-2 is still what you get out of the box, Good button and all.
+
+---
+
+## What's still not right
+
+A few things, in the spirit of [saying where the wall is](/blog/thinkbud-foundation-models-real-case-what-worked-what-didnt):
+
+- **It's a simplified FSRS.** Default weights, a simpler forgetting curve than the reference implementation, and no per-user optimization yet. The real payoff of FSRS comes from fitting those weights to *your* review history. That's on the list.
+- **The target is fixed at 90%.** Some people would happily trade a few points of retention for a lighter queue. There's no slider for that yet.
+- **"Up to 30% fewer reviews"** is what the Settings row says. That figure comes from the FSRS project's own comparisons against SM-2. Treat it as on-paper.
+- The interval previews on the rating buttons run a second copy of the scheduling math so they don't mutate the card. Two copies of a formula is a bug with a calendar invite. I know.
+
+What shipping this taught me is embarrassingly simple: **run the formula by hand before you trust it.** I wired four buttons to a famous algorithm and assumed famous meant correct for my mapping. Ten minutes with a calculator would have shown me the Good button going the wrong way. If you're [building with an AI agent](/learn/vibe-code-native), same rule, only more so. It will happily hand you a textbook SM-2 and never mention what it does to quality 3.
+
+---
+
+If you want to see the scheduler from the user's side of the glass: [ThinkBud](/apps/thinkbud) is free to start on iPhone, iPad and Mac, and it's [on the App Store](https://apps.apple.com/rs/app/thinkbud-notes-flashcards/id6759010323).
