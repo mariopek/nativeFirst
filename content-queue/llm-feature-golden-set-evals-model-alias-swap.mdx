@@ -1,0 +1,186 @@
+---
+title: "Your LLM Feature Passed Every Demo. Then the Model Behind the Alias Changed and Nobody Told Your Tests."
+description: "A practical guide to evals for developers who ship LLM features: pin model versions instead of floating aliases, build a 30-example golden set from real inputs, grade with plain assertions before reaching for LLM-as-judge, and run it as a Swift Testing suite every time the model, prompt, or temperature changes."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Evals", "Testing", "Swift Testing"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1523705480679-b5d0cc17a656?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A clipboard holding a printed organizer sheet, like a checklist waiting to be ticked off"
+---
+
+{/*
+SEO keywords: LLM evals for app developers, golden set evaluation, pin model version vs alias,
+LLM regression testing, prompt regression test Swift, LLM as judge pitfalls, eval suite Swift Testing,
+model upgrade broke my app, testing nondeterministic AI output, structured output validation
+Internal linking plan: ai-agents-bad-at-testing-tdd-study-2026 (agents and tests),
+context-rot-ai-coding-agents-swift-codebase-2026 (models drift in long contexts),
+foundation-models-generable-structured-output-tool-calling (structured output on device),
+swift-random-not-seedable-flaky-tests-randomnumbergenerator (nondeterminism in tests),
+why-your-on-device-foundation-models-app-feels-dumber (same feature, different model),
+course /learn/unit-testing-with-ai
+No app mention this time (ThinkBud spotlight ran 2026-12-05).
+*/}
+
+Nothing in the diff had changed. No commits, no config edits, no dependency bumps. The "summarize this note into three bullet points" feature had worked for four months, and on a Tuesday it started returning four bullet points. Sometimes five. One user got a haiku.
+
+I spent an hour looking for my bug before I realized there wasn't one. My code said `model: "whatever-latest"`, and "latest" had quietly started meaning something else. The new model was better by every benchmark the vendor published. It was also worse at the one thing my app needed: counting to three.
+
+**That's the whole problem with LLM features in one story.** Your code is deterministic and versioned. The thing it calls is neither, unless you make it so.
+
+---
+
+## Pin the Model Like You Pin a Dependency
+
+You wouldn't write `.package(url: ..., branch: "main")` in a shipping app and then act surprised when a Tuesday push breaks your build. A floating model alias is exactly that, with less warning.
+
+Most providers offer both: a short alias that tracks their newest release, and a dated or versioned identifier that stays put until it's retired. Use the second one in anything users touch. Put it in one place.
+
+```swift
+enum LLMConfig {
+    // Changing this line is a deploy-worthy event. Treat it like a major version bump.
+    static let model = "provider-model-2026-09-15"
+    static let temperature = 0.2
+    static let promptVersion = "summarize-v7"
+}
+```
+
+Pinning doesn't stop change. It turns change into **something you decide to do**, on a day you choose, with a test suite you run first. Pinned versions still get deprecated, and when that email arrives you want to already have the answer to "does the new one still work?"
+
+Which brings us to the test suite you probably don't have.
+
+---
+
+## Why Unit Tests Don't Cover This
+
+Your unit tests mock the LLM client. They should. A test that hits a paid API on every `⌘U` is slow, flaky, and costs money, and I've already written about [why randomness in tests makes you miserable](/blog/swift-random-not-seedable-flaky-tests-randomnumbergenerator).
+
+But a mock only proves your code handles the answer you *imagined*. It says nothing about whether the real model, with your real prompt, produces a usable answer for real inputs. That gap is what an eval covers.
+
+An eval is a deliberately small, deliberately boring thing: **a fixed list of inputs, a check for each output, and a pass rate.** You don't need a platform or a dashboard to start. You need a JSON file and an afternoon.
+
+---
+
+## Step 1: Build a Golden Set From Real Inputs
+
+The single biggest mistake I see (and made) is writing eval cases by hand from your imagination. You'll write clean, well-formed notes in perfect English. Your users write "mtg w/ dan re q3 budget?? ask abt travel" in the elevator.
+
+Pull 30 real inputs. From logs if you have consent and they're anonymized, from your own usage, from support tickets. Then make sure the set includes:
+
+- **The boring middle** — 15 or so typical inputs. These catch regressions on the common path.
+- **The weird edges** — empty-ish notes, a single word, 4,000 words, mixed languages, a pasted URL, emoji soup.
+- **The past bugs** — every time the feature misbehaved in production, that input goes in. Forever.
+
+Thirty is not statistically impressive. It doesn't need to be. Thirty cases that each represent a real failure mode will catch more than 3,000 synthetic ones that all look alike.
+
+```json
+[
+  { "id": "typical-meeting", "input": "mtg w/ dan re q3 budget?? ask abt travel, also lunch thurs", "maxBullets": 3, "mustMention": ["budget"] },
+  { "id": "one-word", "input": "groceries", "maxBullets": 3, "mustMention": [] },
+  { "id": "german-mixed", "input": "Termin beim Zahnarzt verschieben, then call mom about Sunday", "maxBullets": 3, "mustMention": ["Zahnarzt"] },
+  { "id": "regression-haiku", "input": "rainy day, finish the report, water plants", "maxBullets": 3, "mustMention": ["report"] }
+]
+```
+
+---
+
+## Step 2: Grade With Assertions Before You Grade With Vibes
+
+Here's the part everyone skips to the fancy version of. **Most of what you care about can be checked with a plain `if`.**
+
+Did it return valid JSON? Did it return at most three bullets? Did it keep the proper noun the user wrote? Did it stay under 280 characters? Did it avoid answering in a different language than the input? None of that needs another model to judge.
+
+```swift
+struct EvalCase: Decodable, Sendable, CustomTestStringConvertible {
+    let id: String
+    let input: String
+    let maxBullets: Int
+    let mustMention: [String]
+    var testDescription: String { id }
+}
+
+struct GradeResult {
+    var failures: [String] = []
+    var passed: Bool { failures.isEmpty }
+}
+
+func grade(_ output: String, against c: EvalCase) -> GradeResult {
+    var result = GradeResult()
+    let bullets = output
+        .split(separator: "\n")
+        .filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-") }
+
+    if bullets.isEmpty { result.failures.append("no bullets") }
+    if bullets.count > c.maxBullets { result.failures.append("\(bullets.count) bullets, max \(c.maxBullets)") }
+    for term in c.mustMention where !output.localizedCaseInsensitiveContains(term) {
+        result.failures.append("dropped '\(term)'")
+    }
+    if output.count > 400 { result.failures.append("too long: \(output.count) chars") }
+    return result
+}
+```
+
+If your feature returns structured data, you're in even better shape: decoding *is* the first assertion. Apple's on-device framework [generates typed output for you](/blog/foundation-models-generable-structured-output-tool-calling); for server models, ask for JSON and treat a decode failure as a failed case, not something to retry silently.
+
+**LLM-as-judge** (asking a second model "is this summary faithful?") has its place, for tone and faithfulness and things a regex can't see. But it's another nondeterministic model with its own opinions, and it will happily grade a confident wrong answer as excellent. Add it last, for the checks you genuinely can't express in code, and spot-check its verdicts by hand.
+
+---
+
+## Step 3: Run It as a Test Suite, on Purpose
+
+I run evals as a Swift Testing suite that's **off by default** and only runs when I ask for it. It uses the real client, the real prompt, and the pinned model.
+
+```swift
+import Testing
+import Foundation
+
+let evalCases: [EvalCase] = {
+    let url = Bundle.module.url(forResource: "summarize-golden", withExtension: "json")!
+    return try! JSONDecoder().decode([EvalCase].self, from: Data(contentsOf: url))
+}()
+
+@Suite(
+    "Summarize evals",
+    .enabled(if: ProcessInfo.processInfo.environment["RUN_EVALS"] == "1"),
+    .serialized
+)
+struct SummarizeEvals {
+    let client = LiveLLMClient(model: LLMConfig.model, temperature: LLMConfig.temperature)
+
+    @Test(arguments: evalCases)
+    func summary(_ c: EvalCase) async throws {
+        let output = try await client.summarize(c.input)
+        let result = grade(output, against: c)
+        #expect(result.passed, "\(c.id): \(result.failures.joined(separator: ", "))\n---\n\(output)")
+    }
+}
+```
+
+`.serialized` keeps you friendly with rate limits. The output goes into the failure message, because when an eval fails, the first thing you want is the actual text the model wrote, not a boolean.
+
+Run it when any of these change: **the model identifier, the prompt, the temperature, the system instructions, or the post-processing code.** That's the list. If you can't remember to run it, put it in a CI job that only triggers on changes to the file holding `LLMConfig` and your prompt templates.
+
+---
+
+## Step 4: Expect Less Than 100%, and Track the Number
+
+This is where evals stop feeling like normal tests. Run the same suite twice at temperature 0.2 and you might get 28/30, then 29/30. That's not a broken test. That's the nature of the thing you're testing.
+
+So I don't treat a single failure as a red build. I treat **the pass rate** as the signal:
+
+- Baseline the current model: run the suite three times, write the pass rate down.
+- When you consider a new model, run it three times too. Compare.
+- A case that fails on all three runs is a real regression. A case that fails once in three is a flaky edge, and it goes on a watch list.
+
+The day the "latest" alias moved under me, the new model would have scored around 18/30 on bullet count alone. I'd have seen it in four minutes instead of in a support email. That's the entire return on investment, and it's enormous for an afternoon of work.
+
+---
+
+## The Monday Takeaway
+
+AI features don't fail like normal code. They don't crash; they [drift](/blog/context-rot-ai-coding-agents-swift-codebase-2026). They get a little longer, a little more creative, a little less obedient, and every individual answer looks plausible enough that nobody files a bug until a lot of users have been annoyed.
+
+You can't make the model deterministic. You can make *your relationship with it* deterministic: a pinned version, a golden set built from real inputs, assertions you can read, and a pass rate you check before every change. It's the same discipline as [the tests AI agents keep skipping](/blog/ai-agents-bad-at-testing-tdd-study-2026), applied to the AI itself.
+
+And if you've ever shipped the [same feature on a different model](/blog/why-your-on-device-foundation-models-app-feels-dumber) and wondered why it suddenly felt dumber, now you'll have numbers instead of a feeling. If you want the broader workflow for testing alongside AI tools, the [unit testing with AI lesson](/learn/unit-testing-with-ai) is a good next stop.
+
+Thirty cases. One JSON file. Start with the input that bit you last.
