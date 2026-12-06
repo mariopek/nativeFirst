@@ -1,0 +1,200 @@
+---
+title: "Your Agent's Tool Returned 12,000 Tokens. The Model Re-Read Them 22 Times."
+description: "A tool result isn't read once. It sits in the conversation and gets sent back to the model on every later turn, so one fat JSON dump costs you for the rest of the loop and crowds out the stuff that matters. Here's the arithmetic, and four boring fixes: project the fields, page the list, write errors as instructions, and cap everything."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Agents", "MCP", "AI", "LLM", "Context Engineering"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1500067803284-4304564c8655?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A desk seen from above, buried under stacks of loose paper around a keyboard and monitor"
+---
+
+{/*
+SEO keywords: agent tool result size, MCP tool response too large, context window tool output,
+LLM agent token cost per turn, tool result truncation, MCP server design best practices,
+agent loop input tokens grow, context engineering tool outputs, paginate tool results LLM,
+tool error messages for agents, Swift MCP server tool response
+Internal linking plan: context-rot-ai-coding-agents-swift-codebase-2026 (what a full window does to quality),
+mcp-model-context-protocol-ios-developer-guide-2026 (what a tool is),
+ai-coding-tools-pricing-trap-2026 (where the bill comes from),
+ai-agent-database-disaster-aviation-safety-checklist (agents doing what the tool lets them),
+course /learn/anatomy-of-a-good-prompt
+No app mention this time. Evergreen: no model names, no prices.
+*/}
+
+I wrote a tool called `search_tickets` for a little internal agent. It took a query, hit our tracker, and returned the matches. All of them. Every field. Pretty-printed, because I'm a considerate person.
+
+The agent worked. It was also slow, expensive, and by the back half of any long task it had a habit of forgetting what I'd asked for in the first place. I blamed the model for a week. Then I logged the size of each request and found the actual culprit, which was me. **A tool result isn't read once. It's read on every turn after it arrives**, and I'd been handing the model a phone book and asking it to carry it around all day.
+
+---
+
+## The Loop Nobody Draws Honestly
+
+Every agent diagram shows a tidy circle: model calls tool, tool returns, model thinks, repeat. What the circle hides is that the model has no memory between those steps. The chat-style APIs are stateless. Each turn, your code sends the **whole conversation so far**: system prompt, user message, every tool call, every tool result. Then the model answers, you append that, and you send the whole thing again.
+
+So the history only grows. And a tool result from turn 3 is still sitting there on turn 25, getting shipped back as input every single time.
+
+Here's the arithmetic that made me wince. Say `search_tickets` returns 12,000 tokens (not hard: at a rough four characters per token, that's a 48 KB JSON blob, which is forty tickets with HTML bodies). It lands on turn 3 of a 25-turn task. It's then included as input on turns 4 through 25.
+
+**That's 22 re-reads. 264,000 input tokens. For one tool call**, most of whose content the model needed exactly none of.
+
+This is on paper, to be clear. I'm multiplying, not benchmarking, and the real number depends on your loop. But the shape is right: total input over a task grows roughly with the square of the number of turns, and big early results are the worst offenders, because they ride along the longest.
+
+---
+
+## "But Prompt Caching"
+
+Yes. Most providers will cache a stable prefix and charge you much less to re-read it. That takes real money off the bill, and you should turn it on.
+
+It doesn't fix the other two problems.
+
+**The window is still full.** A cached token occupies exactly as much context as an uncached one. If your tool results eat most of the window, the harness starts compacting or dropping history, and the thing that gets squeezed is usually the user's original instructions.
+
+**The model still has to pay attention to it.** I wrote about [context rot](/blog/context-rot-ai-coding-agents-swift-codebase-2026) a while back: the more irrelevant text in the window, the worse the model gets at finding the relevant bit. Forty ticket bodies of someone's stack trace are a very effective way to bury "only touch the billing module."
+
+Caching makes the phone book cheaper to carry. It's still a phone book.
+
+---
+
+## Fix 1: Return What the Next Decision Needs
+
+My tool returned the API's `Ticket` object because that's what I had. But the model's next decision after a search is almost always "which of these do I open?" That takes an ID, a title, a status. Not the HTML body, not the watcher list.
+
+So the tool gets its own, smaller output type. If you've read the [MCP guide](/blog/mcp-model-context-protocol-ios-developer-guide-2026), this is the string you hand back as the tool's content:
+
+```swift
+import Foundation
+
+struct Ticket: Codable {
+    let id: String
+    let title: String
+    let status: String
+    let updatedAt: Date
+    let body: String
+    let htmlBody: String
+    let watchers: [String]
+    let metadata: [String: String]
+}
+
+struct TicketSummary: Encodable {
+    let id: String
+    let title: String
+    let status: String
+    let updated: String
+}
+
+struct ToolPage<Item: Encodable>: Encodable {
+    let items: [Item]
+    let returned: Int
+    let total: Int
+    let note: String?
+}
+
+func searchTicketsResult(_ matches: [Ticket], limit: Int = 20) throws -> String {
+    let day = Date.ISO8601FormatStyle().year().month().day()
+
+    let items = matches
+        .sorted { $0.updatedAt > $1.updatedAt }
+        .prefix(limit)
+        .map {
+            TicketSummary(
+                id: $0.id,
+                title: String($0.title.prefix(80)),
+                status: $0.status,
+                updated: $0.updatedAt.formatted(day)
+            )
+        }
+
+    let note = matches.count > limit
+        ? "Showing \(limit) of \(matches.count), most recently updated first. "
+            + "Narrow the query, or call get_ticket(id) for the full text of one."
+        : nil
+
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys] // compact; no .prettyPrinted
+
+    let page = ToolPage(items: items, returned: items.count, total: matches.count, note: note)
+    return String(decoding: try encoder.encode(page), as: UTF8.self)
+}
+```
+
+Three small things are doing the work here.
+
+**A projection type.** `TicketSummary` exists only for the model. Full details live behind a second tool, `get_ticket(id)`, which the agent calls for the one or two tickets it actually cares about.
+
+**Dates as `2026-03-14`.** The model didn't need milliseconds and a time zone offset to decide which ticket is recent.
+
+**No pretty printing.** Indentation is whitespace the model pays for and you never see. Compact JSON, sorted keys so the output is stable (which also keeps that cache prefix intact).
+
+---
+
+## Fix 2: Page It, and Say So
+
+The `limit` matters more than the projection. An unbounded list is a bug waiting for the day someone searches for "error".
+
+But a silent cutoff is worse than no cutoff, because the model will confidently tell the user there are 20 matching tickets. That's why `total` and `note` are in the payload. **The truncation notice is part of the result.** It tells the model what it's not seeing and what to do about it, in plain words, right where it's looking.
+
+Same rule for anything that can be arbitrarily long: logs, file contents, diffs, query results. Put a hard cap at the last line of defense too.
+
+```swift
+func capped(_ text: String, maxCharacters: Int = 8_000) -> String {
+    guard text.count > maxCharacters else { return text }
+    let dropped = text.count - maxCharacters
+    return String(text.prefix(maxCharacters))
+        + "\n[truncated: \(dropped) more characters. Ask for a narrower range.]"
+}
+```
+
+This one is for text output. Chopping JSON in the middle gives the model broken JSON, so structured results should be limited by item count, like above, and only fall through to `capped` if something went badly wrong.
+
+---
+
+## Fix 3: Errors Are Prompts Too
+
+My first error path returned the raw response from the tracker. A full HTML 502 page. Into the context. Where it stayed.
+
+A tool error is the one moment the model most needs a short, clear instruction, and it's where most tools dump the most garbage. Write errors the way you'd want a coworker to tell you:
+
+```swift
+enum ToolFailure: Error {
+    case unknownStatus(String)
+    case upstream(statusCode: Int)
+
+    var messageForModel: String {
+        switch self {
+        case .unknownStatus(let value):
+            "Unknown status '\(value)'. Valid values: open, in_progress, closed."
+        case .upstream(let code):
+            "The ticket service returned HTTP \(code). This is not caused by your input. "
+                + "Retry once; if it fails again, tell the user the tracker is down."
+        }
+    }
+}
+```
+
+One sentence about what happened, one about what to do next. No stack trace. The stack trace goes in *your* logs, where a human with a debugger can use it. This matters for safety as much as cost: an agent that gets a vague error tends to [improvise](/blog/ai-agent-database-disaster-aviation-safety-checklist), and improvising is how you end up reading a postmortem.
+
+---
+
+## Fix 4: Measure the Thing
+
+None of this would have taken me a week if I'd logged one number from the start: the size of every tool result, per call.
+
+```swift
+func logged(_ tool: String, _ result: String) -> String {
+    let approxTokens = result.utf8.count / 4
+    print("tool=\(tool) bytes=\(result.utf8.count) ~tokens=\(approxTokens)")
+    return result
+}
+```
+
+Dividing bytes by four is crude and it's fine. You're not billing with it. You're looking for the tool that's ten times bigger than the others, and there's always one. Most APIs also report input tokens per request in the response's usage data; plot that against turn number for one long task and the staircase tells you exactly which call did the damage. It's also the fastest way to understand [where the bill actually comes from](/blog/ai-coding-tools-pricing-trap-2026).
+
+---
+
+## The Takeaway
+
+I'd been treating tool output like an API response: return everything, let the client pick. But the client here re-reads the entire response before every single thought it has, forever, and pays by the word.
+
+**A tool's return value is a prompt.** It deserves the same editing you'd give the system prompt: only what's needed for the next decision, a pointer to where the rest lives, and a clear sentence when something's missing or broken. If you want the longer version of that discipline, the [Anatomy of a Good Prompt](/learn/anatomy-of-a-good-prompt) lesson is the same idea aimed at the text you write yourself.
+
+After the rewrite, `search_tickets` returns well under a tenth of what it used to. The agent stopped forgetting the task halfway through. I'd love to tell you that was a clever fix. It was deleting fields.
