@@ -1,0 +1,165 @@
+---
+title: "My Agent Sent the Same Invoice Reminder Twice. The Tool Timed Out, So It Tried Again."
+description: "When an agent's write tool times out, the model does the helpful thing and calls it again, so the email goes out twice, the charge runs twice, the ticket gets filed twice. Here's why the tool call ID can't save you, how to build an idempotency key from the action instead of the arguments, and a small Swift ledger that turns retries into no-ops."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Agents", "AI", "LLM", "MCP", "Idempotency"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1763958470434-bf7f5065cc3b?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A messy pile of paper receipts, one of them stamped as not valid for travel"
+---
+
+{/*
+SEO keywords: agent tool idempotency, LLM tool call retry duplicate, AI agent sent email twice,
+idempotency key tool calling, MCP write tool design, agent side effects retry,
+tool call timeout outcome unknown, agent harness retry duplicate actions,
+Swift actor idempotency ledger, safe write tools for AI agents
+Internal linking plan: ai-agent-database-disaster-aviation-safety-checklist (agents doing what the tool lets them),
+mcp-model-context-protocol-ios-developer-guide-2026 (what a tool is),
+llm-feature-golden-set-evals-model-alias-swap (testing LLM features),
+jsonencoder-bytes-hmac-signature-mismatch-swift (JSONEncoder output and hashing),
+course /learn/debugging-with-ai
+No app mention. Evergreen: no model names, no prices, vendor-agnostic.
+*/}
+
+A client emailed me on a Thursday morning. Politely, which made it worse. They'd gotten two reminders about the same overdue invoice, four seconds apart, from the little agent I'd built to chase late payments.
+
+My first guess was a bug in the scheduler, and I went looking for one. The scheduler was fine. The agent had called `send_reminder`, the email provider took longer than my 10-second timeout, my tool returned `"error: request timed out"`, and the model did what any eager intern would do with that message. **It tried again.** The first request hadn't failed, though. It had just been slow, and the email had already gone out.
+
+Nothing in that chain is a model problem. It's the oldest bug in distributed systems, and an agent gives it one more way to happen.
+
+---
+
+## Three Ways an Agent Does Something Twice
+
+I've now hit all three. They look different in the logs, but the root cause is the same.
+
+**1. The model retries a timeout.** A timeout doesn't mean the action failed. It means you don't know what happened. If your tool turns "I don't know" into the word "error", the model reads it as "failed" and calls the tool again. From the model's point of view that's correct. You told it the thing didn't happen.
+
+**2. The harness retries a step.** Lots of agent loops wrap "call the model, run the tools it asked for" in one generic retry. If the *next* model call fails with a 5xx or a dropped stream, the retry re-runs the whole step, tool execution included. I had exactly this: a `withRetry { try await step() }` that seemed perfectly reasonable at the time.
+
+**3. Resume replays the transcript.** Your process crashes after the tool ran but before you saved its result. On restart you load the conversation, see a tool call with no result, and helpfully execute it. Now the email has gone out twice and the logs show nothing odd.
+
+The common thread: **a write tool is a network call with side effects, and you gave a non-deterministic caller the ability to repeat it.** Payments people solved this decades ago, and Stripe's `Idempotency-Key` header exists for exactly this reason. Agent builders, me included, keep rediscovering it one duplicate email at a time.
+
+---
+
+## "Just Use the Tool Call ID" (It Doesn't Work)
+
+This was my second guess, and it's the one I see most often. Every tool call from every major API comes with an ID. Why not dedupe on that?
+
+Because **the ID is attached to the model's output, not to your intent.** In case 1, the retry is a brand-new tool call with a brand-new ID, so the dedupe sees nothing to dedupe. In case 2, the re-run step asks the model again and gets a fresh response with fresh IDs. The ID only protects you in case 3, and only if you stored it.
+
+So I tried hashing the arguments instead. That got me closer, then failed in a way that taught me something. My tool took `invoice_id`, `recipient`, and `message`. On the retry, the model reworded the message: "Just a friendly reminder" became "A quick reminder." Different arguments, different hash, second email.
+
+**The key has to describe the action, not the request.** For "remind about invoice 1042" the identity of the action is the task, the tool, and the invoice. The wording of the email is a detail of how you do it, and it doesn't belong in the key.
+
+---
+
+## A Ledger That Turns Retries Into No-Ops
+
+Here's the shape I ended up with, in Swift because that's what the agent runs on. The ledger records an action *before* it starts and stores the result *after*. A second call with the same key never reaches the network.
+
+```swift
+import CryptoKit
+import Foundation
+
+enum LedgerEntry: Sendable {
+    case inFlight(startedAt: Date)
+    case done(result: String, finishedAt: Date)
+    case unknown(startedAt: Date)
+}
+
+actor ToolLedger {
+    private var entries: [String: LedgerEntry] = [:]
+
+    /// Identity of the *action*: task + tool + the fields that name the target.
+    /// Never include free text the model writes (messages, notes, summaries).
+    static func key(task: String, tool: String, identity: [String: String]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var hasher = SHA256()
+        hasher.update(data: Data("\(task)|\(tool)|".utf8))
+        hasher.update(data: try encoder.encode(identity))
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    func run(key: String, _ work: @Sendable () async throws -> String) async throws -> String {
+        switch entries[key] {
+        case .done(let result, let finishedAt):
+            return "ALREADY DONE at \(finishedAt.formatted()). Result: \(result). Do not call this tool again for this target."
+        case .inFlight:
+            return "This exact action is already running. Do not call it again. Use check_status to see the outcome."
+        case .unknown:
+            return "OUTCOME UNKNOWN: an earlier attempt timed out and may have succeeded. Do not retry. Call check_status, or tell the user."
+        case nil:
+            break
+        }
+
+        entries[key] = .inFlight(startedAt: .now)
+        do {
+            let result = try await work()
+            entries[key] = .done(result: result, finishedAt: .now)
+            return result
+        } catch let error as URLError where error.code == .timedOut || error.code == .networkConnectionLost {
+            // The request may have landed. Remember that we don't know.
+            entries[key] = .unknown(startedAt: .now)
+            return "OUTCOME UNKNOWN: the request timed out and may have succeeded. Do not retry. Call check_status, or tell the user."
+        } catch {
+            // Failed before anything could have happened (validation, auth, 4xx). Safe to try again.
+            entries[key] = nil
+            throw error
+        }
+    }
+}
+```
+
+And the tool itself:
+
+```swift
+func sendReminder(taskID: String, invoiceID: String, recipient: String, message: String) async throws -> String {
+    let key = try ToolLedger.key(
+        task: taskID,
+        tool: "send_reminder",
+        identity: ["invoice_id": invoiceID, "recipient": recipient]  // no `message`
+    )
+    return try await ledger.run(key: key) {
+        try await mailer.send(to: recipient, body: message, idempotencyKey: key)
+    }
+}
+```
+
+A few details here that took me longer to get right than I'd like to admit.
+
+**The actor's reentrancy works in your favor.** While `work()` is suspended, a second call with the same key can enter the actor, and it sees `.inFlight`. That's exactly the behavior you want: the duplicate gets an answer right away instead of queuing up behind the slow request.
+
+**`.sortedKeys` matters.** A `[String: String]` has no stable order, and two encodes of the same dictionary can produce different bytes. I learned that the hard way with [HMAC signatures that wouldn't match](/blog/jsonencoder-bytes-hmac-signature-mismatch-swift). With sorted keys and string values, the same identity hashes to the same key.
+
+**Pass the key downstream when you can.** If your email provider or payment API accepts an idempotency key, hand it this one. Then even case 3, where your local ledger is gone, gets caught on their side.
+
+**In-memory is the demo version.** For real use, the ledger lives in the same database as the thing you're changing, ideally written in the same transaction. Otherwise a crash between "sent" and "recorded" brings case 3 straight back.
+
+---
+
+## Words Are Part of the Fix
+
+Look at what the ledger *returns*. It doesn't just block the duplicate. It tells the model, in plain words, what happened and what to do next.
+
+That's half the fix. When I first added dedupe, I returned `"error: duplicate"`. The model read "error", decided the send had failed, and tried a *different* tool, `send_email`, which went straight around my ledger. **The model acts on your tool results exactly as written.** "Outcome unknown, don't retry, check status or ask the user" leads to very different behavior than "timeout".
+
+So I also added the boring companion tool: `check_status(invoice_id)`, which asks the provider whether a message went out. It's read-only, so it's safe to call a hundred times, and it gives the model somewhere to go when the answer is "I don't know".
+
+---
+
+## The Rules I Follow Now
+
+- **Split read tools from write tools.** Reads can be retried freely. Writes go through the ledger, every one of them, with no exceptions for "small" actions. The ones that seem small are the ones that send emails.
+- **Key on the target, not the text.** Task ID + tool + the IDs of the thing being changed. If the model writes it, it isn't part of the identity.
+- **Never return a bare "timeout".** Return "outcome unknown", what to do instead, and a status tool to do it with.
+- **Make the harness retry the model call, not the step.** Retry the API request that failed. Tools that already ran keep their results.
+- **Test the retry on purpose.** Put a fake mailer that sleeps past the timeout into your test suite and assert exactly one send. It's the same habit as [keeping a golden set for your LLM feature](/blog/llm-feature-golden-set-evals-model-alias-swap): you can't eyeball a probabilistic system into being correct.
+
+None of this is new. It's the same discipline as any payments code, applied to a caller that improvises. [The agent that deleted a production database](/blog/ai-agent-database-disaster-aviation-safety-checklist) and my double email are the same story at different stakes. The agent did exactly what the tools let it do.
+
+If you're exposing tools over [MCP](/blog/mcp-model-context-protocol-ios-developer-guide-2026), this matters even more, because you don't control the client's retry logic at all. Your server is the only place the guarantee can live. And if you ever need to work out why an agent did something twice, the habits in the [debugging with AI lesson](/learn/debugging-with-ai) are a good place to start. Read the actual transcript before you believe anyone's story about it, including the agent's.
+
+My client got an apology and, eventually, paid. The agent hasn't sent a duplicate since. It still times out, just as often as before. Now it says so honestly and checks the status instead of guessing.
