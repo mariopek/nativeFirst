@@ -1,0 +1,185 @@
+---
+title: "Your LLM Returns Valid JSON 99% of the Time. The Other 1% Is Where Your App Breaks."
+description: "Structured output from an LLM fails in a handful of boring, predictable ways: truncation at max_tokens, refusals, enum drift, and fields that are valid JSON but nonsense. Here's how to tell them apart, why schema-constrained output fixes only some of them, and a Swift decoding layer that checks the stop reason before it ever touches the JSON."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Structured Output", "Swift", "Codable"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1571211974050-e3bf77392682?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A sheet of paper torn in half, the two pieces no longer lining up"
+---
+
+{/*
+SEO keywords: LLM JSON output fails, structured output LLM validation, max_tokens truncated JSON,
+stop_reason max_tokens, LLM refusal structured output, schema constrained decoding,
+Codable decode LLM response Swift, repair invalid JSON LLM retry, LLM enum drift,
+production LLM feature reliability
+Internal linking plan: llm-feature-golden-set-evals-model-alias-swap (evals catch drift),
+ios-apps-leaking-llm-api-keys-llmjacking-2026 (call the model from your backend),
+foundation-models-first-on-device-ai-feature-no-backend (on-device guided generation),
+context-rot-ai-coding-agents-swift-codebase-2026 (long contexts degrade),
+course /learn/anatomy-of-a-good-prompt
+*/}
+
+There's a scene in every heist movie where the crew has rehearsed the plan a hundred times, the vault opens on cue, and then the getaway van doesn't start. Nobody planned for the van. The van always worked.
+
+That's what JSON from an LLM feels like in production. You test it forty times in a playground and it's perfect. You ship it. And then, somewhere around the eight-hundredth real request, your `JSONDecoder` throws `dataCorrupted` and a user stares at a spinner that never ends.
+
+I hit this on a feature that turned a messy pasted note into a structured task list. Worked every time I tried it. Failed about once a day in the logs. **The failures weren't random, though.** They came in four flavors, and once I sorted them, three were easy to fix.
+
+---
+
+## Flavor one: the model ran out of room
+
+This was most of mine. The user pasted a long note, the model started writing a long task list, and it hit `max_tokens` halfway through the seventh task. What came back was:
+
+```json
+{"tasks": [{"title": "Call the bank", "due": "2026-12-10"}, {"title": "Renew pass
+```
+
+Not malformed because the model got confused. Malformed because it was **cut off mid-sentence**, like a phone call that drops while someone's still talking.
+
+The fix isn't a smarter JSON parser. The API already told you what happened: every major LLM API returns a stop reason alongside the content. On Anthropic's API it's `stop_reason`, and when the model hits the token ceiling it's `"max_tokens"` instead of `"end_turn"`. OpenAI has `finish_reason: "length"`. Same idea.
+
+**Check the stop reason before you decode anything.** A truncated response isn't a parsing problem, it's a budget problem, and it wants a different response from your code: raise the limit, ask for less, or split the work.
+
+---
+
+## Flavor two: the model said no
+
+Sometimes a user pastes something that trips a safety behavior, and instead of `{"tasks": [...]}` you get a polite paragraph explaining why the model won't help. Your decoder sees the letter "I" where it expected a brace and gives up.
+
+Newer APIs make this explicit. Anthropic added a `"refusal"` stop reason, so you can tell a deliberate refusal from a formatting accident. If your API doesn't, the tell is simple: the text doesn't start with `{` at all.
+
+This one matters because **the right UI is different.** Truncation is your bug. A refusal is a message for the user, and "Something went wrong, try again" is the worst possible copy for it. They'll try again. It'll refuse again. Now they think your app is broken.
+
+---
+
+## Flavor three: valid JSON, wrong shape
+
+This is the sneaky one. The JSON parses fine. Then you hit:
+
+```json
+{"tasks": [{"title": "Call the bank", "priority": "urgent"}]}
+```
+
+Your enum has `low`, `medium`, `high`. The model decided "urgent" was more expressive. It's not wrong, exactly. It's just not your contract.
+
+I've also seen `"due": "next Tuesday"` where I asked for ISO 8601, and a `"tasks"` key renamed to `"items"` after a model update. That last one is exactly the kind of quiet drift I wrote about in [the golden-set evals post](/blog/llm-feature-golden-set-evals-model-alias-swap) — the alias moved, the output moved with it, and nothing in my tests noticed.
+
+**This is the flavor schema-constrained output actually fixes.** Most providers now offer some form of structured output where you hand over a JSON Schema and the decoder is constrained token by token to match it — the model literally can't emit `"urgent"` if the schema says it can't. Apple's on-device Foundation Models framework does the same thing with `@Generable`, which I used in [my first on-device AI feature](/blog/foundation-models-first-on-device-ai-feature-no-backend). If your provider supports it, turn it on. It's the cheapest reliability win on this list.
+
+But notice what it doesn't fix: it can't stop truncation, because a schema can't make room that isn't there, and it can't stop a refusal. Constrained decoding guarantees the shape of what gets written. It says nothing about whether the writing finished.
+
+---
+
+## Flavor four: correct shape, garbage content
+
+`{"tasks": [{"title": "", "due": "2026-02-30"}]}`
+
+Passes the schema. February 30th is a string matching a date pattern. Empty titles are strings. Nothing breaks until a user sees a blank row on a date that doesn't exist.
+
+No API feature saves you here. This is plain old input validation, the same thing you'd do with a form a human filled in. Treat the model like a fast, confident, occasionally careless intern: trust the format, check the facts.
+
+---
+
+## One decoding layer for all four
+
+Here's the shape I ended up with. It's not clever. The point is the order of the checks.
+
+```swift
+import Foundation
+
+struct TaskList: Decodable {
+    struct Task: Decodable {
+        enum Priority: String, Decodable { case low, medium, high }
+        let title: String
+        let due: String?
+        let priority: Priority?
+    }
+    let tasks: [Task]
+}
+
+enum LLMOutputError: Error {
+    case truncated            // hit max_tokens: our budget problem
+    case refused(String)      // model declined: show the user its message
+    case malformed(Error)     // not JSON, or wrong shape
+    case invalid([String])    // right shape, bad content
+}
+
+struct LLMResponse {
+    let text: String
+    let stopReason: String    // "end_turn", "max_tokens", "refusal", ...
+}
+
+func decodeTaskList(_ response: LLMResponse) throws -> TaskList {
+    // 1. Did the model finish? Check before touching the JSON.
+    switch response.stopReason {
+    case "max_tokens":
+        throw LLMOutputError.truncated
+    case "refusal":
+        throw LLMOutputError.refused(response.text)
+    default:
+        break
+    }
+
+    // 2. Is it the shape we asked for?
+    let list: TaskList
+    do {
+        list = try JSONDecoder().decode(TaskList.self, from: Data(response.text.utf8))
+    } catch {
+        throw LLMOutputError.malformed(error)
+    }
+
+    // 3. Does the content make sense?
+    var problems: [String] = []
+    let dateFormatter = ISO8601DateFormatter()
+    dateFormatter.formatOptions = [.withFullDate]
+
+    for (index, task) in list.tasks.enumerated() {
+        if task.title.trimmingCharacters(in: .whitespaces).isEmpty {
+            problems.append("task \(index): empty title")
+        }
+        if let due = task.due, dateFormatter.date(from: due) == nil {
+            problems.append("task \(index): unparseable due date '\(due)'")
+        }
+    }
+    guard problems.isEmpty else { throw LLMOutputError.invalid(problems) }
+
+    return list
+}
+```
+
+Two notes. First, `"refusal"` is Anthropic's spelling; map your provider's equivalent in whatever layer builds `LLMResponse`. Second, I deliberately didn't make `Priority` decode leniently with a fallback to `.medium`. Silently coercing "urgent" to "medium" hides exactly the drift you want to see in your logs.
+
+---
+
+## What to do with each error
+
+The whole reason to split the errors is that each one wants a different reaction:
+
+- **`truncated`** — don't retry the same request; it'll truncate again. Retry once with a higher `max_tokens` or ask for fewer items, and log it, because it means your budget is wrong for real inputs.
+- **`refused`** — never auto-retry. Show the model's text, or a friendly version of it.
+- **`malformed`** — retry once, and include the decoder's error in the follow-up ("Your previous response failed to parse: …"). Models are surprisingly good at fixing their own JSON when told what broke. One retry, not a loop.
+- **`invalid`** — same as malformed, with the problem list. If the second attempt also fails, drop the bad rows and show the rest rather than failing the whole thing.
+
+That repair retry is cheap, but it's a second call, and it doubles your latency on the bad path. I cap it at one and track how often it fires. When the repair rate creeps up, that's a prompt problem or a model change, not something to retry harder.
+
+---
+
+## The part I got wrong first
+
+My first fix was a "JSON repair" function: strip markdown fences, close unclosed brackets, chop trailing commas. It made the error rate go down, which felt great for about a week.
+
+Then I noticed users complaining that long notes "lost the last few tasks." Of course they did. My repair function was cheerfully closing truncated arrays, and the app was presenting six tasks out of ten as the complete list. **I'd turned a loud failure into a quiet one**, which is the worst trade in software.
+
+Stripping a markdown code fence the model wrapped around valid JSON is fine. Closing brackets the model never wrote is lying to your user.
+
+---
+
+## The takeaway
+
+LLM JSON doesn't fail randomly. It fails because the model ran out of room, declined, drifted off your schema, or filled the schema with nonsense — and each of those has a different fix. Read the stop reason first, constrain the shape where the API lets you, validate the content like a human typed it, and retry exactly once with the error attached.
+
+The van will still fail to start sometimes. But at least now you'll know whether it's out of gas or someone took the keys.
+
+If you're calling a model straight from your iOS app, put that decoding layer on your own backend, next to the API key that [shouldn't be in your binary anyway](/blog/ios-apps-leaking-llm-api-keys-llmjacking-2026). And if the long-note case keeps biting you, [context rot](/blog/context-rot-ai-coding-agents-swift-codebase-2026) is the next thing to read. For the prompt side of all this, the [anatomy of a good prompt](/learn/anatomy-of-a-good-prompt) lesson covers how to ask for structure in the first place.
