@@ -29,7 +29,7 @@ AI = {'ai','claude','anthropic','openai','google ai','gemini','aws','llm',
       'cursor','vibe coding','open source ai'}
 SPOT = {'app spotlight'}
 
-APPS = ['ThinkBud', 'PromptKit', 'RoleBud', 'Invoize']
+APPS = ['ThinkBud', 'PromptKit', 'Invoize']  # RoleBud retired 2026-12-09
 
 posts = []
 for p in sorted(glob.glob('src/content/blog/*.mdx')):

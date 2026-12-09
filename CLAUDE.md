@@ -46,9 +46,11 @@ Rules for this lane:
 ### Lane 3 — App spotlight (one post every ~2 weeks)
 Roughly every 14 days, write about one of our own apps: **ThinkBud** (study app,
 iOS/iPadOS/macOS → `/apps/thinkbud`), **PromptKit** (AI prompt manager, iOS →
-`/apps/promptkit`), **RoleBud** (AI CV generator + interview coach, iOS/macOS →
-`/apps/rolebud`), **Invoize** (macOS invoicing → `/apps/invoize`).
-Renovise has no page — don't link it.
+`/apps/promptkit`), **Invoize** (invoices & estimates, iPhone/iPad/Mac →
+`/apps/invoize`; free web tools at `/tools/payment-qr/` and `/tools/pausal-kalkulator/`).
+Renovise has no page — don't link it. **RoleBud is retired from the site** (removed
+from every app list on 2026-12-09): no spotlights, no casual mentions, no new links
+to `/apps/rolebud`.
 
 `scripts/blog-topic-plan.sh` tells you when one is due and which app to feature:
 it honors `scripts/blog-spotlight-next.txt` when an app is pinned there, and
