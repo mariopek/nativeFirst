@@ -26,7 +26,15 @@ export const NAV_LINKS = [
       { label: 'Field Notes', href: '/learn/field-notes', description: 'Standalone iOS dev write-ups from shipped apps' },
     ],
   },
-  { label: 'Tools', href: '/tools' },
+  {
+    label: 'Tools',
+    href: '/tools',
+    children: [
+      { label: 'All Free Tools', href: '/tools', description: 'iOS dev utilities and invoicing tools' },
+      { label: 'Payment QR Generator', href: '/tools/payment-qr/', description: 'NBS IPS QR, SEPA GiroCode & HUB3' },
+      { label: 'Paušal 6M/8M Kalkulator', href: '/tools/pausal-kalkulator/', description: 'Limiti, KPO i PDV prag za paušalce' },
+    ],
+  },
   { label: 'Contact', href: '/contact' },
 ];
 
