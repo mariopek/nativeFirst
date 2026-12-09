@@ -1,0 +1,235 @@
+---
+title: "Your TaskGroup Returned the Thumbnails in the Wrong Order. It Was Never Promising Yours."
+description: "Swift's withTaskGroup hands results back in the order child tasks finish, not the order you added them, so appending to an array silently scrambles your data. Here's how to keep input order with indices, cap concurrency with a sliding window instead of firing 500 requests at once, and test that the order holds."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Swift", "Swift Concurrency", "Async Await", "iOS Development", "Performance"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1461896836934-ffe607ba8211?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Runners in a stadium race crossing the track in a staggered line, each finishing at a different moment"
+---
+
+{/*
+SEO keywords: withTaskGroup order of results, TaskGroup results out of order Swift,
+Swift concurrency preserve order, concurrent map Swift async, limit concurrency TaskGroup,
+max concurrent tasks Swift, sliding window task group, withThrowingTaskGroup cancel siblings,
+download images concurrently Swift order, Swift Testing async order test
+Internal linking plan: array-removefirst-quadratic-queue-swift (popFirst on a slice),
+checked-continuation-double-resume-crash-swift (other concurrency footgun),
+asyncimage-caching-swiftui-scroll-performance (thumbnails in lists),
+swift-random-not-seedable-flaky-tests-randomnumbergenerator (tests that only fail sometimes),
+course /learn/swiftui-in-practice-13-swift-6-concurrency
+*/}
+
+A marathon publishes two lists. One is sorted by bib number, the order people signed up in. The other is sorted by finish time. Nobody at the finish line hands out medals in bib order, and nobody expects them to.
+
+`withTaskGroup` only keeps the finish-time list. I forgot that once, and a beta tester sent me a screenshot of their own face next to their manager's name.
+
+---
+
+## The bug that only shows up on good Wi-Fi
+
+The screen was a team directory. Load the people, then fetch every avatar concurrently, because doing it serially was visibly slow. The code looked completely reasonable:
+
+```swift
+func loadAvatars(for people: [Person]) async -> [Avatar?] {
+    await withTaskGroup(of: Avatar?.self) { group in
+        for person in people {
+            group.addTask { await AvatarLoader.load(person.avatarURL) }
+        }
+
+        var avatars: [Avatar?] = []
+        for await avatar in group {
+            avatars.append(avatar)          // the bug lives here
+        }
+        return avatars
+    }
+}
+```
+
+Then the view zipped `people` with `avatars` by position. On the simulator, against a local mock server where every response took roughly the same time, it mostly worked. On a real phone, a few avatars were already in the URL cache and came back in a millisecond, while the rest took a couple hundred. The cached ones jumped the queue, and everybody's face shifted down a row.
+
+**A task group yields results in the order child tasks finish.** Not the order you called `addTask`. That's the documented behavior, not a quirk. Child tasks run concurrently, and `next()` (which `for await` calls under the hood) returns whichever one completed first. The group has no idea you cared about the original order, because you never told it.
+
+The worst part is that it fails *sometimes*. A test against a mock with uniform latency passes forever. It's the same flavor of trouble as [tests that only fail with an unlucky random seed](/blog/swift-random-not-seedable-flaky-tests-randomnumbergenerator): the logic is wrong all the time, the symptom only shows up when the timing cooperates.
+
+---
+
+## Fix one: carry the position with the result
+
+The group won't remember your order, so the child task has to. Return the index alongside the value and write it into a preallocated slot:
+
+```swift
+func loadAvatars(for people: [Person]) async -> [Avatar?] {
+    await withTaskGroup(of: (Int, Avatar?).self) { group in
+        for (index, person) in people.enumerated() {
+            group.addTask {
+                (index, await AvatarLoader.load(person.avatarURL))
+            }
+        }
+
+        var avatars = [Avatar?](repeating: nil, count: people.count)
+        for await (index, avatar) in group {
+            avatars[index] = avatar
+        }
+        return avatars
+    }
+}
+```
+
+One caveat: `enumerated()` gives you an offset, which only equals an index because `people` is an `Array`. On a slice, use `zip(people.indices, people)`.
+
+Honestly, though, I'd rather not rely on positions at all. If the thing you're loading belongs to something with an identity, key the result by that identity:
+
+```swift
+func loadAvatars(for people: [Person]) async -> [Person.ID: Avatar] {
+    await withTaskGroup(of: (Person.ID, Avatar?).self) { group in
+        for person in people {
+            group.addTask { (person.id, await AvatarLoader.load(person.avatarURL)) }
+        }
+
+        var avatars: [Person.ID: Avatar] = [:]
+        for await (id, avatar) in group {
+            avatars[id] = avatar
+        }
+        return avatars
+    }
+}
+```
+
+The view then looks up `avatars[person.id]`. If the list gets re-sorted, filtered, or reloaded halfway through, nothing goes wrong, because nothing depended on position in the first place. **An index is a fact about one array at one moment. An ID is a fact about the data.**
+
+(Under Swift 6 strict concurrency, `Person` needs to be `Sendable` for the child task to capture it. A plain struct of `let` properties gets that for free.)
+
+---
+
+## Bug two, hiding right behind the first
+
+Once the order was fixed, I looked at the network inspector and winced. A directory of 400 people meant 400 child tasks, which meant 400 requests fired in the same instant.
+
+`addTask` doesn't queue anything. It starts the work. URLSession will cap connections per host and park the rest, so the phone doesn't melt, but you still get 400 tasks holding memory, a request timeout clock that starts ticking for requests that are really just waiting in line, and a CDN that may well decide you're a small denial-of-service attack. The avatars at the top of the screen, the only ones the user can see, compete on equal terms with the ones 380 rows down.
+
+The fix is a sliding window. Start a handful of tasks, and every time one finishes, start the next:
+
+```swift
+func loadAvatars(
+    for people: [Person],
+    maxConcurrent: Int = 6
+) async -> [Person.ID: Avatar] {
+    await withTaskGroup(of: (Person.ID, Avatar?).self) { group in
+        var pending = people[...]
+        var avatars: [Person.ID: Avatar] = [:]
+
+        // Fill the window.
+        for _ in 0..<maxConcurrent {
+            guard let person = pending.popFirst() else { break }
+            group.addTask { (person.id, await AvatarLoader.load(person.avatarURL)) }
+        }
+
+        // One finishes, one starts.
+        while let (id, avatar) = await group.next() {
+            avatars[id] = avatar
+            if let person = pending.popFirst() {
+                group.addTask { (person.id, await AvatarLoader.load(person.avatarURL)) }
+            }
+        }
+        return avatars
+    }
+}
+```
+
+`people[...]` turns the array into an `ArraySlice`, and `popFirst()` on a slice just moves the start index, so it's O(1). That matters, because [`removeFirst()` on an Array shifts every element](/blog/array-removefirst-quadratic-queue-swift) and turns a 400-item queue into a quiet little quadratic.
+
+The order you add tasks in now matters again, in a good way. The first six people get fetched first, so the visible rows fill in first. A good chunk of the perceived speed came from this, not from adding more concurrency.
+
+---
+
+## Bug three: the error that went nowhere
+
+The real `AvatarLoader` throws, so the real code used `withThrowingTaskGroup`. That changes the rules in two ways that are easy to miss.
+
+First, **an error only surfaces when you consume the result that carries it.** A child task's error comes out of `try await group.next()` or `for try await`. If your loop throws, the group cancels every remaining child task and waits for them to wind down before the error leaves the closure. If you never iterate, as with a group you only used to "fire off some work", in my experience the error just disappears.
+
+Second, **one failure cancels everyone**, which is exactly right for all-or-nothing work ("load these five config files, or fail the launch") and exactly wrong for avatars. One 404 on one profile picture shouldn't blank the whole directory. For best-effort work, catch inside the child and return `nil`:
+
+```swift
+group.addTask {
+    let avatar = try? await AvatarLoader.load(person.avatarURL)
+    return (person.id, avatar)
+}
+```
+
+Now the group is non-throwing again, and one bad URL costs you one grey circle.
+
+Cancellation, by the way, is cooperative. `cancelAll()` sets a flag. URLSession's async APIs notice it and throw, but a child task that's crunching through a CPU loop will keep going until it checks `Task.isCancelled` or calls `try Task.checkCancellation()`. If your child tasks do real work between awaits, give them somewhere to check.
+
+---
+
+## The reusable version, plus a test that proves it
+
+I eventually got tired of writing this pattern by hand and pulled it into a helper:
+
+```swift
+extension Array where Element: Sendable {
+    /// Maps concurrently, at most `maxConcurrent` at a time,
+    /// and returns results in the same order as `self`.
+    func concurrentMap<T: Sendable>(
+        maxConcurrent: Int = 4,
+        _ transform: @escaping @Sendable (Element) async -> T
+    ) async -> [T] {
+        let items = self
+        return await withTaskGroup(of: (Int, T).self) { group in
+            var results = [T?](repeating: nil, count: items.count)
+            var nextIndex = 0
+
+            func startNext() {
+                guard nextIndex < items.count else { return }
+                let index = nextIndex
+                nextIndex += 1
+                group.addTask { (index, await transform(items[index])) }
+            }
+
+            for _ in 0..<Swift.max(1, maxConcurrent) { startNext() }
+
+            while let (index, value) = await group.next() {
+                results[index] = value
+                startNext()
+            }
+            return results.map { $0! } // every slot is filled exactly once
+        }
+    }
+}
+```
+
+The test is the important bit, because the bug hides from a uniform-latency mock. **Make the latency deliberately non-uniform, with the first item the slowest**, so that completion order is the reverse of input order:
+
+```swift
+import Testing
+
+@Test func concurrentMapKeepsInputOrder() async {
+    let input = Array(0..<8)
+
+    let output = await input.concurrentMap(maxConcurrent: 8) { n in
+        // Item 0 sleeps longest, item 7 shortest: they finish backwards.
+        try? await Task.sleep(for: .milliseconds(10 * (8 - n)))
+        return n * 10
+    }
+
+    #expect(output == input.map { $0 * 10 })
+}
+```
+
+Swap the helper's body for the naive `append` version and this fails every time instead of once a month. That's the whole point of the test: turn a timing bug into a deterministic one.
+
+---
+
+## What I check for now
+
+Whenever I see a task group in review, three questions, in this order:
+
+- **Does anything downstream assume the results line up with the inputs?** Look for `append` inside `for await`, followed by a `zip` or an index lookup later. That's the bug.
+- **How big can the input get?** If the answer is "however many rows the server returns," it needs a window.
+- **What should one failure do?** If one bad item shouldn't take down the rest, the `try?` belongs inside the child, not around the group.
+
+None of this is new or exotic. It's [the same family as the continuation you resume twice](/blog/checked-continuation-double-resume-crash-swift): structured concurrency gives you safe tools that still do exactly what they say, not what you assumed. If you want the bigger picture of how isolation and Sendable fit around these groups, the [Swift 6 concurrency lesson](/learn/swiftui-in-practice-13-swift-6-concurrency) walks through it, and if your thumbnails are slow for a different reason, [decoding them at full size is the usual suspect](/blog/asyncimage-caching-swiftui-scroll-performance).
+
+The group was always honest about the order. It just reported the finish line, and I was reading it as the starting list.
