@@ -12,8 +12,8 @@ export const NAV_LINKS = [
     label: 'Apps',
     href: '/apps/invoize',
     children: [
+      { label: 'Invoize', href: '/apps/invoize', description: 'Invoices & estimates for iPhone, iPad & Mac' },
       { label: 'ThinkBud', href: '/apps/thinkbud', description: 'AI learning companion for iOS' },
-      { label: 'RoleBud', href: '/apps/rolebud', description: 'AI CV generator & interview prep for iOS & Mac' },
       { label: 'PromptKit', href: '/apps/promptkit', description: 'AI prompt manager & community' },
     ],
   },
@@ -42,8 +42,8 @@ export const APPS = {
   invoize: {
     name: 'Invoize',
     tagline: 'Professional invoices. Zero complexity.',
-    description: 'Create beautiful, professional invoices in seconds. Designed exclusively for macOS with a native experience that feels right at home on your Mac.',
-    platform: 'macOS' as const,
+    description: 'Create clean PDF invoices and estimates on iPhone, iPad, and Mac in seconds. No cloud account, no mandatory subscription, and your data syncs only through your own iCloud. Pro adds NBS IPS QR, HUB3 and SEPA GiroCode payment codes on every invoice, plus KPO tracking.',
+    platform: 'iOS, iPadOS & macOS' as const,
     status: 'available' as const,
     icon: '/images/apps/invoize-icon.png',
     appStoreUrl: 'https://apps.apple.com/app/invoize/id6758670584',
@@ -53,7 +53,7 @@ export const APPS = {
       { title: 'Client Management', description: 'Keep track of all your clients and their information in one organized place.', icon: 'users' },
       { title: 'Tax Calculations', description: 'Automatic tax calculations so you never have to worry about getting the numbers wrong.', icon: 'calculator' },
       { title: 'Multiple Currencies', description: 'Work with clients globally. Support for multiple currencies built right in.', icon: 'globe' },
-      { title: 'Your Data Stays Local', description: 'No cloud, no subscriptions. Your invoicing data stays on your Mac, always.', icon: 'lock' },
+      { title: 'Your Data Stays Yours', description: 'No cloud account and no mandatory subscription. Your invoices sync only through your own iCloud across iPhone, iPad, and Mac.', icon: 'lock' },
     ],
   },
   thinkbud: {
