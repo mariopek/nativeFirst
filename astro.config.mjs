@@ -41,6 +41,12 @@ export default defineConfig({
     mdx(),
     react(),
     sitemap({
+      // Standalone static tools in public/tools/ aren't Astro routes, so the
+      // sitemap integration can't discover them on its own.
+      customPages: [
+        'https://nativefirstapp.com/tools/payment-qr/',
+        'https://nativefirstapp.com/tools/pausal-kalkulator/',
+      ],
       filter: (page) => !page.includes('/api/') && !page.includes('/experiment/'),
       changefreq: 'weekly',
       priority: 0.7,
