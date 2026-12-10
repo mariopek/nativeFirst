@@ -1,0 +1,179 @@
+---
+title: "Changing Your Agent's Rules Mid-Session Used to Torch the Prompt Cache. Gemini Just Added a Side Door."
+description: "Prompt caching is a prefix match, so editing the system prompt or tool list halfway through an agent session forces the model to re-read the whole conversation at full price. Gemini's new mid-conversation system_input fixes that on its API. Here's why the problem exists on every provider, what the new feature does, and how to structure any agent so rule changes append instead of rewrite."
+pubDate: 2026-12-10
+tags: ["Google AI", "Agents", "LLM", "Prompt Caching", "Gemini"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1532308805823-0c85813d7a3f?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "An open book with a bookmark resting between its pages"
+---
+
+{/*
+SEO keywords: prompt caching invalidation, change system prompt mid conversation, Gemini API system_input,
+Gemini Interactions API mid-conversation instructions, added_tools removed_tools, agent tool list changes cache,
+prompt cache prefix match, long-running agent cost, dynamic tool permissions agent, Claude prompt caching tools order
+Internal linking plan: context-rot-ai-coding-agents-swift-codebase-2026 (long sessions degrade),
+llm-feature-golden-set-evals-model-alias-swap (eval the change),
+agentjacking-sentry-mcp-injection-coding-agents-2026 (untrusted text near instructions),
+github-copilot-usage-billing-parking-meter-2026 (tokens are the bill now),
+course /learn/anatomy-of-a-good-prompt
+*/}
+
+There's a scene in every heist movie where someone changes the plan halfway through. "New rule: nobody touches the vault." And nobody makes the crew start the whole movie over from the opening credits to hear it.
+
+LLM APIs did make you do that. If your agent was 80 turns into a session and you needed to change one rule, you either whispered it in a user message and hoped, or you edited the system prompt and paid to have the entire conversation re-read from the top.
+
+Last week Google shipped a fix for this on the Gemini API. It's a small feature, it's in preview, and the reason it exists is more useful to you than the feature itself, whichever model you're paying.
+
+---
+
+## The Cache Is a Prefix, Not a Memory
+
+Prompt caching sounds like the model "remembers" your conversation. It doesn't. The provider stores the processed state of a **prefix** of your request: every token from the beginning up to some point. On the next call, if your request starts with exactly the same tokens, that part is billed at the cheaper cached rate and skips most of the processing time.
+
+The important words there are "starts with exactly the same tokens."
+
+Requests are assembled in a fixed order. On Anthropic's API that order is tools, then system prompt, then messages. Gemini puts tool declarations at the start of the prompt too. So the most stable-looking stuff sits at the very front, which is great right up until you want to change it.
+
+Change one word in the system prompt and every token after that word no longer matches. Add one tool and the mismatch starts before the system prompt even begins. The cache doesn't hold "most of it." It holds the part before the first difference, and in this layout the first difference is near the top.
+
+**A prefix cache is like a bookmark in a book, not a highlighter.** Rewrite page 2 and the bookmark on page 300 is worthless.
+
+---
+
+## The Two Workarounds Everyone Used
+
+I've built agents that hit this, and Google's announcement names the same two hacks I reached for.
+
+**Hack one: put the new rule in a user message.** Something like `[SYSTEM NOTICE: refunds are paused for this account]` appended to the next user turn. The cache survives. The problem is that it's a user message. The model weighs it like user text, and any actual user can type the exact same bracketed string. You've built a rule that the person you're constraining can forge.
+
+**Hack two: rewrite the system prompt and eat the cost.** It's correct. It's also a full-price re-read of the entire session every time a permission flips, plus the latency of reprocessing a long context. On a support agent that changes mode three times per conversation, that adds up quickly.
+
+I shipped hack one in a prototype and felt clever for about a day. Then I typed the notice myself as a test user, with the opposite instruction, and the model followed whichever one came last. Not my proudest afternoon.
+
+---
+
+## What Gemini Actually Shipped
+
+The feature lives in Gemini's Interactions API (the `v1beta` endpoint), in public preview for Gemini 4 models. You chain turns with `previous_interaction_id`, and you can now put a `system_input` step directly before a turn's `user_input`.
+
+Per Google's announcement, that step carries the same authority as the top-level system instruction and outranks user messages. It's appended at the current turn boundary, so everything earlier stays byte-identical and keeps its cached pricing. The trimmed version of their example:
+
+```python
+turn2 = client.interactions.create(
+    model="gemini-4-neon",
+    previous_interaction_id=turn1.id,
+    system_instruction=system_instruction,   # unchanged from turn 1
+    tools=tools,                             # unchanged from turn 1
+    input=[
+        {
+            "type": "system_input",
+            "content": [{"type": "text", "text":
+                "This account is under billing review. Refunds are paused; offer to escalate."}],
+            "removed_tools": [{"type": "function", "name": "issue_refund"}],
+            "added_tools": [{
+                "type": "function",
+                "name": "create_escalation_ticket",
+                "description": "Escalate a billing review issue to support.",
+                "parameters": {"type": "object",
+                               "properties": {"order_id": {"type": "string"}},
+                               "required": ["order_id"]},
+            }],
+        },
+        {"type": "user_input", "content": [{"type": "text", "text": "Refund order 12345."}]},
+    ],
+)
+```
+
+A few details worth knowing before you build on it:
+
+- **Keep the top-level `system_instruction` and `tools` identical on every turn.** Change those and you're back to busting the cache. The updates go in the `system_input` step.
+- **Rules stack and the newest one wins.** Each `system_input` stays in effect for the rest of the session. If two conflict, the model favors the most recent one.
+- **`removed_tools` runs before `added_tools`**, so you can replace a tool definition in place within one step.
+- **One `system_input` per turn**, and only function tools for now, not MCP server tools.
+- **No separate fee.** Those tokens bill at normal input rates, and earlier turns stay eligible for cached rates.
+
+I haven't benchmarked the cost savings myself, so treat the economics as on paper. The mechanism is sound though, and it follows directly from how prefix caching works.
+
+---
+
+## Removing a Tool Is Not a Permission System
+
+Google's post includes a line I'd like to see in bold in every agent tutorial: `system_input` and the tool add/remove fields **steer the model; they don't enforce anything.** Your backend should still authorize every function call before running it.
+
+That's not legal boilerplate. Removing `issue_refund` from the tool list makes the model much less likely to call it. It doesn't stop a stale client, a replayed request, or a model that hallucinates a call to a tool it remembers from turn 12. The refund endpoint still has to check "is this account under billing review?" on its own.
+
+The same post says to keep untrusted content out of `system_input`. If you pipe a webpage, a ticket body, or a tool result into the highest-authority slot in the conversation, you've handed prompt injection a promotion. I wrote about [agents treating untrusted text as instructions](/blog/agentjacking-sentry-mcp-injection-coding-agents-2026) before, and this slot is worse because it has extra authority.
+
+**Use the model to decide what to try. Use your code to decide what's allowed.**
+
+---
+
+## The Pattern Works on Every Provider
+
+Most of you aren't switching to the Interactions API this week, and you don't need to. The underlying rule applies to any API with prefix caching:
+
+**Front of the request: things that never change during a session. Back of the request: things that do.**
+
+In practice:
+
+1. **Declare the superset of tools up front**, then gate them at execution time instead of adding and removing declarations. A tool that returns `"Refunds are paused for this account. Offer escalation."` costs you nothing in cache terms.
+2. **Keep the system prompt static per session.** No timestamps, no "current user: Ana," no A/B variants that flip mid-conversation. Dynamic facts go in a message near the end.
+3. **Serialize deterministically.** Sorted JSON keys, no pretty printing, stable tool order. A dictionary that reorders between calls quietly breaks the prefix match while looking identical in your logs.
+4. **On APIs without an authoritative mid-session slot, mark rule changes as coming from your app,** and make sure your app (not the user's typed text) is the only thing that can produce that marker. Then enforce the rule server-side anyway, per the section above.
+
+Point 3 bites people the most, because nothing fails. The response is fine and the bill is just higher. So I added a cheap guard to my own Swift client that hashes the parts of the request that are supposed to be frozen and complains when they change mid-session:
+
+```swift
+import CryptoKit
+import Foundation
+
+struct ToolSpec: Codable, Equatable {
+    let name: String
+    let description: String
+    let parameters: [String: String]
+}
+
+struct StablePrefix: Codable {
+    let systemPrompt: String
+    let tools: [ToolSpec]
+}
+
+/// Catches accidental cache-busting: the frozen part of the request
+/// must hash the same on every turn of a session.
+final class PrefixGuard {
+    private var expected: String?
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]   // deterministic bytes, no pretty printing
+        return e
+    }()
+
+    func check(_ prefix: StablePrefix, turn: Int) throws {
+        let data = try encoder.encode(prefix)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+
+        guard let expected else {
+            self.expected = hash
+            return
+        }
+        if hash != expected {
+            assertionFailure("Turn \(turn): stable prefix changed. The whole conversation re-bills at full price.")
+        }
+    }
+}
+```
+
+Call `check` before every request in debug builds. The first time it fires you'll probably find a `Date()` interpolated into a system prompt. That was my bug, and the fix was moving one line.
+
+---
+
+## So What Changes on Monday
+
+If you run long agent sessions on Gemini, look at every place you currently rewrite the system prompt or tool list mid-session and move that into `system_input`. That's a straight cost and latency win, provided you keep the top-level fields frozen.
+
+If you're on another provider, the takeaway is structural. **Treat everything above the latest message as append-only.** Audit what in your request actually changes between turns. In my experience it's usually something small and accidental, like a timestamp or a reordered dictionary, rather than a deliberate change.
+
+Long sessions already have enough problems. [Context rot](/blog/context-rot-ai-coding-agents-swift-codebase-2026) degrades quality as the window fills, and with [usage-based billing](/blog/github-copilot-usage-billing-parking-meter-2026) every re-read token is on someone's invoice. Not paying twice for the same 80 turns is the easy part to fix.
+
+One last thing: when you move a rule from a user message into a real system slot, the model's behavior will shift slightly, because the rule has more authority now. Run your [golden-set evals](/blog/llm-feature-golden-set-evals-model-alias-swap) before and after. And if your rules are vague to begin with, a better cache won't help; [how you write the instruction](/learn/anatomy-of-a-good-prompt) still matters more than where you put it.
