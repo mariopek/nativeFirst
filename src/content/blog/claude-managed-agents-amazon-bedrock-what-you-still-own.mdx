@@ -1,0 +1,166 @@
+---
+title: "Claude Managed Agents Landed on Bedrock. AWS Runs the Agent Loop Now. Here's What You Still Own."
+description: "Claude Managed Agents for Amazon Bedrock (preview) runs the agent loop, session state and prompt caching as a managed AWS service, with tools executing in a tool runner you control. What it takes off your plate, what it doesn't, how the IAM, Auto permission mode and memory stores work, and the parts of the bill nobody puts in the headline."
+pubDate: 2026-12-12
+tags: ["AWS", "Anthropic", "Agents", "Claude", "AI Industry"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1629837093109-11325d6e7afd?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Bundles of network cables plugged into server racks in a data center"
+---
+
+{/*
+SEO keywords: Claude Managed Agents Amazon Bedrock, Bedrock agents Claude preview, AgentCore runtime tool runner,
+managed agent loop AWS, AnthropicBedrock sessions API, agent IAM role ManagedAgentsExecutionRole,
+Claude agent memory store Bedrock, AgentCore Gateway MCP tools, agent permission Auto Always ask,
+Claude Managed Agents pricing, run Claude agents in your AWS account
+Internal linking plan: ai-agent-database-disaster-aviation-safety-checklist (blast radius / permissions),
+agentjacking-sentry-mcp-injection-coding-agents-2026 (MCP tools as an attack surface),
+context-rot-ai-coding-agents-swift-codebase-2026 (whole-conversation resend, long sessions),
+llm-feature-golden-set-evals-model-alias-swap (versioned agents need evals),
+course /learn/vibe-code-native
+*/}
+
+Every agent I've built starts the same way. A forty-line `while` loop, a `switch` on the tool name, a `subprocess.run` I promise myself I'll sandbox later, and a list called `messages` that grows until something falls over. The demo works on the first afternoon. Then I spend three weeks on everything that isn't the agent.
+
+Retries. Streaming progress to the UI. Persisting the conversation so a deploy doesn't kill a half-finished task. Figuring out why the prompt cache hit rate is zero. **None of that is the product.** It's plumbing, and every team writes the same plumbing.
+
+AWS announced this month that it will do the plumbing for you — at least for Claude. **Claude Managed Agents for Amazon Bedrock** went into preview, and the [AWS launch post](https://aws.amazon.com/blogs/machine-learning/introducing-claude-managed-agents-for-amazon-bedrock-preview/) is unusually concrete about what moves to their side and what stays on yours. That second list is the interesting one.
+
+Fair warning: I haven't run this in production. Everything below is from AWS's own docs and launch post, read carefully, with my opinions layered on top. On paper, not on a pager.
+
+---
+
+## What actually moves to AWS
+
+The pitch is simple. Anthropic built Managed Agents to own the agent loop and tuned it for Claude; the Bedrock version has AWS operating that service and processing the data inside your account's controls.
+
+Concretely, the managed side does four things:
+
+- **Runs the loop.** Call the model, get a tool request, dispatch it, feed the result back, repeat.
+- **Keeps session state.** A session is one conversation with one agent. It survives across messages, so follow-ups just work.
+- **Handles prompt caching.** Built in. You don't place cache breakpoints yourself.
+- **Lets you steer mid-run.** You can interrupt or redirect an agent while it's working, which in a hand-rolled loop is the feature everyone puts in the backlog and nobody ships.
+
+You talk to it through an API shaped like the Claude API, signed with your AWS credentials instead of an API key. The building blocks are **Agent** (model + system prompt + tools, versioned on every edit), **Environment** (where tools run), **Session**, and **Events** (everything in and out, streamable).
+
+Here's the shape of a call, trimmed from AWS's own quickstart:
+
+```python
+# pip install "anthropic[bedrock]"
+from anthropic import AnthropicBedrock
+
+client = AnthropicBedrock(aws_region="us-west-2")
+
+session = client.beta.sessions.create(
+    agent="<agent ID>",
+    environment_id="<your AgentCore Runtime ARN>",
+)
+
+with client.beta.sessions.events.stream(session.id) as stream:
+    client.beta.sessions.events.send(
+        session.id,
+        events=[{"type": "user.message", "content": [
+            {"type": "text", "text": "Summarize the failing tests in this repo."}]}],
+    )
+    for event in stream:
+        if event.type == "agent.message":
+            for block in event.content:
+                if block.type == "text":
+                    print(block.text, end="")
+        elif event.type == "session.status_idle":
+            if event.stop_reason.type != "requires_action":
+                break
+```
+
+Notice what's missing: no `messages` list, no tool dispatch table, no retry wrapper. Your code sends a message and reads events. That's the whole contract.
+
+**The agent loop just became a dependency instead of a codebase.** For a lot of teams, that's the right trade.
+
+---
+
+## The tool runner is still yours. So is its blast radius.
+
+Here's the sentence in the AWS post I'd tattoo on the inside of every platform engineer's eyelids: the tool runner "does not restrict what a command can do."
+
+Read that twice. The managed service decides *what* to run. **Your tool runner runs it, as whatever user and role you gave it.** If that container can reach your production database, so can the agent.
+
+You get two placement options:
+
+1. **AgentCore runtime.** The service spins up a fresh container per session in your account, on first message. Sessions are isolated from each other, you run no servers. Commands inherit the runtime's IAM role, network and storage.
+2. **Your own compute.** EC2, ECS, EKS, Lambda MicroVMs, your laptop. The runner connects *outbound* to the service with a role whose only permission is `bedrock:CreateAnthropicSessionConnection`. No inbound ports.
+
+I like the outbound-only design a lot. It means the agent can't be reached from the internet through the runner. But "isolated from other sessions" is not the same as "isolated from your stuff." The isolation boundary is the container; **the permission boundary is whatever IAM role you attached to it**, and that part is entirely on you.
+
+I wrote about [an agent that deleted a production database in nine seconds](/blog/ai-agent-database-disaster-aviation-safety-checklist). Managed infrastructure doesn't change that story at all. It just changes whose loop issued the `DROP`.
+
+The practical rule: build the runtime role the way you'd build one for an intern with root anxiety. Read-only by default. One bucket, not `s3:*`. No path to prod credentials. Then widen it when the agent proves it needs more, not before.
+
+---
+
+## "Auto" means a model approves the model
+
+Built-in tools — `bash`, `read`, `write`, `edit`, `glob`, `grep`, plus seven memory tools — each get an access control setting: **Auto, Always ask, Always allow, Always deny.**
+
+Auto is the default for the six command-and-file tools, and AWS describes it plainly: a Claude model checks the call before it runs. If it's unsure, the call pauses and you get an `agent.tool_use` event with `evaluated_permission == "ask"`, which you answer with a `user.tool_confirmation`.
+
+That's genuinely useful. It's also a classifier, and classifiers have false negatives. I'd treat Auto as a smoke detector, not a sprinkler system. It'll catch the obvious stuff. It won't stop a perfectly reasonable-looking `rm` in the wrong directory, because the call *looks* reasonable.
+
+So for anything with side effects outside the sandbox — deploys, emails, payments, writes to shared storage — I'd set **Always ask** and build the approval into your UI. It's one event handler. Cheap insurance.
+
+MCP tools come in through **AgentCore Gateway**, which signs calls with the agent's role and can enforce its own policies. That's nicer than pasting client secrets into config files. It doesn't make the tools trustworthy, though — a tool's *output* is still text the model reads, and [tool output is an injection surface](/blog/agentjacking-sentry-mcp-injection-coding-agents-2026). The gateway controls who calls what. It doesn't sanitize what comes back.
+
+---
+
+## Memory that outlives the session
+
+Sessions start empty. **Memory stores** don't. They're text files an agent reads and writes across sessions — user preferences, what last week's run learned, the weird build flag your repo needs.
+
+Two things worth knowing:
+
+- **The agent decides when to save a memory.** You can seed it, but you don't control every write.
+- **Session transcripts, events and memory stores persist until you delete them.** By design.
+
+Put those together and you get something that behaves a lot like a database the model writes to unsupervised. I'd want a retention policy on day one, a job that reviews what's in there, and a clear answer to "what happens when a customer asks us to forget them." Bring your own KMS key if you need it — but set it on the project *before* the first agent, session or memory store, because that's when it gets decided.
+
+Memory also cuts the other way. A store full of stale or wrong notes is [context rot](/blog/context-rot-ai-coding-agents-swift-codebase-2026) with a persistence layer. An agent that confidently "remembers" an outdated convention is worse than one that remembers nothing.
+
+---
+
+## Multi-agent, with a ceiling
+
+You can make one agent a **coordinator** that calls up to 20 other agents, each with its own instructions and tools, all in the same session and tool runner. Sub-agents can't call agents of their own. One level deep, hard stop.
+
+I'm glad about that limit. Recursive agent trees are fun to draw and miserable to debug. Twenty specialists under one manager is already more org chart than most of my projects deserve.
+
+Note the shared runner, though: every sub-agent's commands land in the same container. Separate prompts, same blast radius.
+
+---
+
+## The bill, including the quiet lines
+
+AWS says there's **no separate charge** for Managed Agents. You pay normal Bedrock prices for model calls, AgentCore runtime for session time, S3 for files.
+
+Two quieter lines from the same page:
+
+- **ECR storage for the tool runner image and CloudWatch Logs storage are billed even when nothing is running**, until you delete them. Small numbers, but they never go to zero.
+- **The loop still resends the whole conversation every step.** AWS's own explainer says so: the model keeps no memory between calls. Managed caching softens that, but a 60-step session is still a 60-step session. Long agent runs cost what long agent runs cost; managed infrastructure doesn't change the token math.
+
+Model IDs use Bedrock inference profiles — `us.anthropic.claude-sonnet-5-5`, `eu.`, or `global.` — so pick deliberately if data residency matters to you.
+
+---
+
+## So, Monday
+
+If you're on AWS and you've been maintaining your own Claude agent loop, this is worth an afternoon. Not because your loop is bad, but because it's undifferentiated code you'll have to keep updating every time the model, the caching rules or the tool protocol shifts.
+
+What I'd actually do:
+
+1. **Port one internal, low-stakes agent** — a release-notes writer, a log summarizer — and compare its event trace to your hand-rolled version.
+2. **Write the IAM role before the system prompt.** The prompt is suggestions; the role is physics.
+3. **Flip side-effecting tools to Always ask** and wire up `user.tool_confirmation` before anyone else touches it.
+4. **Pin agent versions in production** and run your [golden-set evals](/blog/llm-feature-golden-set-evals-model-alias-swap) against each new one, since every config edit creates a version.
+5. **Put a retention job on memory stores** the same week you create them.
+
+What I wouldn't do is treat "managed" as "safe." AWS took the loop. The judgment about what that loop is allowed to touch stays with you — and honestly, that was always the hard part. If you're still building the instinct for when an agent's output deserves trust, the [Vibe Code Native course](/learn/vibe-code-native) is where I'd start.
+
+The plumbing is someone else's problem now. The permissions never were.
