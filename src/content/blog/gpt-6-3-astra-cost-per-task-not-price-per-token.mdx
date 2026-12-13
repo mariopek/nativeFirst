@@ -1,0 +1,182 @@
+---
+title: "GPT-6.3 Astra Is ~4x Cheaper per Task Than Fable 5.2. Your Price-per-Token Spreadsheet Can't See Why."
+description: "Artificial Analysis puts GPT-6.3 Astra one point behind Claude Fable 5.2 at about a quarter of the cost per task. What cost per task actually measures, why cached input dominates agent bills, the 272K-token pricing tier that reprices the whole request, the higher hallucination rate, and how to measure cost per task on your own workload before you switch."
+pubDate: 2026-12-13
+tags: ["OpenAI", "LLM", "AI Industry", "Agents", "Claude"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1718488978048-1007b55bccc9?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A taxi meter glowing on a dashboard, counting up the fare"
+---
+
+{/*
+SEO keywords: GPT-6.3 Astra, GPT-6.3 Astra pricing, cost per task LLM, Claude Fable 5.2 vs GPT-6.3 Astra,
+Artificial Analysis Intelligence Index, LLM cost per token vs cost per task, 272K tiered pricing OpenAI,
+prompt caching cost agents, persistent reasoning mode, LLM hallucination rate AA-Omniscience,
+measure LLM cost per task, model routing cost
+Internal linking plan: llm-feature-golden-set-evals-model-alias-swap (evals before swapping models),
+changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input (caching is where the money is),
+ai-coding-tools-pricing-trap-2026 (runaway agent bills),
+context-rot-ai-coding-agents-swift-codebase-2026 (long contexts hurt twice),
+course /learn/anatomy-of-a-good-prompt
+*/}
+
+Two taxis pull up at the curb. One has a lower rate per kilometer printed on the door. The other driver knows the city. You take the cheap one, it takes the scenic route through three tunnels, and you pay more than you would have in the other cab. **The rate on the door was never the price of the ride.**
+
+That's the whole story of this week's model release, and it's worth more than the leaderboard drama around it.
+
+---
+
+## What actually happened
+
+OpenAI shipped [GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/) on December 11. The next day, [Artificial Analysis](https://artificialanalysis.ai/articles/gpt-6-3-astra-new-number-two-intelligence) published its numbers, and the headline is the kind that ends up in Slack channels with no context: **one point behind Claude Fable 5.2 on their Intelligence Index (64 vs 65), at roughly a quarter of the cost per task.**
+
+The concrete figures, from their write-up:
+
+- At max effort, Astra costs **$6.13 per Intelligence Index task**. Fable 5.2 costs **$26.54**.
+- Astra uses **~6x fewer output tokens**. Fable spends roughly 230K more output tokens per task for its one-point lead.
+- List price for Astra is **$8 input / $40 output per million tokens** below 272K input tokens. Same as the previous Astra.
+
+Notice what's missing from that list: any claim that Astra is cheap per token. It isn't, particularly. **It's cheap per task because it thinks in fewer words.**
+
+Everything below is from published numbers. I haven't run Astra against my own workloads yet, so treat this as a reading of the receipts, not a road test.
+
+---
+
+## Price per token is the rate on the door
+
+Here's the mistake I made for most of last year. I had a spreadsheet: model, input price, output price, a column that divided one by the other. When a new model came out, I compared rows and felt very scientific about it.
+
+The spreadsheet answered a question nobody was asking. My bill isn't `price × tokens` for some fixed number of tokens. It's `price × tokens the model decided to use`, and the second factor varies by **5–10x between models** on the same task. A model that reasons for 250K tokens before answering is expensive at any per-token price.
+
+**Cost per task folds both factors into one number.** It's the fare, not the rate. That's why it's the only number on that page I'd actually put in a planning doc.
+
+Which leads to the uncomfortable follow-up: Artificial Analysis's tasks are not your tasks. Their $6.13 is the fare for their route. Yours could be wildly different.
+
+---
+
+## The surprise: most of the bill is input you already sent
+
+This is the detail I'd underline twice. Of Astra's $6.13 per task, **$4.28 is cache reads and writes**. Only $1.79 is reasoning and answer tokens.
+
+Read that again if you build agents. On long, multi-turn agentic work, the expensive part isn't the model thinking. **It's the model re-reading the conversation every turn.** Every tool call appends to the transcript, and the whole transcript goes back in on the next step. Caching makes that cheaper, not free.
+
+I wrote about how easy it is to [torch the prompt cache by changing your agent's rules mid-session](/blog/changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input). This number is why that matters in dollars, not just in latency. If two-thirds of the fare is the transcript, the biggest lever you have isn't model choice. It's **how much you carry from turn to turn** — the same bloat that makes agents dumber over time, as I found out with [context rot in long coding sessions](/blog/context-rot-ai-coding-agents-swift-codebase-2026).
+
+---
+
+## The cliff at 272K
+
+Here's the line in the pricing that should make anyone running long-context agents sit up. Above **272K input tokens**, Astra is priced at **$16 / $60** — double input, 1.5x output — and, per Artificial Analysis, that higher price is **applied to the full request**, not just the tokens past the line.
+
+So it's not a gentle slope. It's a step:
+
+- 270K input tokens at $8 per million: about **$2.16** in input.
+- 274K input tokens at $16 per million: about **$4.38** in input.
+
+Four thousand extra tokens. Double the input bill for that call. And agent transcripts creep — nobody notices step 38 crossing the line, because nothing breaks. The task just gets quietly more expensive. If your agent hovers around that size, a trim-before-you-cross rule pays for itself on day one.
+
+---
+
+## Measure your own fare
+
+So what do you do on Monday? You don't switch models because of a chart. You measure **cost per task on your own golden set**, with both candidates, and compare that.
+
+You need usage numbers per call, which every major API returns, and a price sheet you fill in from the vendor's pricing page. Here's the meter I'm using, in Swift because that's where my LLM features live:
+
+```swift
+import Foundation
+
+struct CallUsage {
+    var uncachedInput: Int
+    var cacheRead: Int
+    var cacheWrite: Int
+    var output: Int
+
+    var totalInput: Int { uncachedInput + cacheRead + cacheWrite }
+}
+
+/// Fill these in from the vendor's pricing page. Prices are USD per 1M tokens.
+struct PriceSheet {
+    struct Rates { var input, cacheRead, cacheWrite, output: Double }
+
+    var standard: Rates
+    var longContext: Rates?          // nil if the model has no tier
+    var longContextThreshold: Int?   // e.g. 272_000
+
+    func rates(for usage: CallUsage) -> Rates {
+        if let threshold = longContextThreshold, let long = longContext,
+           usage.totalInput > threshold {
+            return long              // whole request repriced, not just the overflow
+        }
+        return standard
+    }
+
+    func cost(of usage: CallUsage) -> Double {
+        let r = rates(for: usage)
+        let perToken = { (count: Int, price: Double) in Double(count) * price / 1_000_000 }
+        return perToken(usage.uncachedInput, r.input)
+             + perToken(usage.cacheRead, r.cacheRead)
+             + perToken(usage.cacheWrite, r.cacheWrite)
+             + perToken(usage.output, r.output)
+    }
+}
+
+struct TaskFare {
+    var calls: [CallUsage] = []
+    var succeeded = false
+
+    func total(_ prices: PriceSheet) -> Double {
+        calls.reduce(0) { $0 + prices.cost(of: $1) }
+    }
+
+    func callsOverTier(_ prices: PriceSheet) -> Int {
+        guard let threshold = prices.longContextThreshold else { return 0 }
+        return calls.filter { $0.totalInput > threshold }.count
+    }
+}
+```
+
+Then run your golden set — the same thirty-odd real inputs I described in [the post about evals before model swaps](/blog/llm-feature-golden-set-evals-model-alias-swap) — and report three numbers per model:
+
+```swift
+func report(_ fares: [TaskFare], prices: PriceSheet, model: String) {
+    let passed = fares.filter(\.succeeded)
+    let spend = fares.reduce(0) { $0 + $1.total(prices) }
+    let overTier = fares.reduce(0) { $0 + $1.callsOverTier(prices) }
+
+    print("""
+    \(model)
+      pass rate:              \(passed.count)/\(fares.count)
+      cost per SUCCESSFUL task: $\(String(format: "%.3f", spend / Double(max(passed.count, 1))))
+      calls over price tier:  \(overTier)
+    """)
+}
+```
+
+The middle line is the one that matters. **Divide total spend by successful tasks, not all tasks.** A model that's half the price but fails a third of the time and needs a retry, or a human, isn't half the price. Failed runs are part of the fare.
+
+---
+
+## The part of the chart I'd worry about
+
+Cheaper and nearly as smart sounds like an easy call. Two details in the same write-up say slow down.
+
+**Hallucination went up.** Astra's AA-Omniscience hallucination rate rose 5 points to 64%, versus 59% for Fable 5.2. That benchmark rewards a model for saying "I don't know" and punishes confident wrong answers. Per the write-up, Astra knows slightly less than its predecessor and abstains less often, so **more of its answers are confident guesses that turn out wrong.** If your feature answers factual questions, that's a different product, not a cheaper one. Your golden set needs cases where the right answer is "I don't have that."
+
+**The new long mode costs more, not less.** Astra adds *persistent reasoning*, which replaces effort levels with a deadline — up to 24 hours. In Artificial Analysis's tests it scored between xhigh and max **at 3x the cost of max**, and it actually scored lower on one science benchmark. It's a tool for specific hard jobs, not a default. If it ends up as the default in some wrapper library, you'll find out on the invoice, the same way people found out about [AI coding tools burning money overnight](/blog/ai-coding-tools-pricing-trap-2026).
+
+---
+
+## What I'm actually changing
+
+Not my default model. Not yet. Here's the list instead:
+
+1. **Kill the price-per-token column.** The spreadsheet now has cost per successful task, per workload, measured.
+2. **Log cache read/write tokens separately.** If they're two-thirds of the bill, I want to see them move when I change the system prompt.
+3. **Add a context budget below the 272K line** for anything that routes to Astra, with summarization before the agent crosses it.
+4. **Add "should abstain" cases to every golden set.** A cheaper model that guesses confidently is a support ticket generator.
+5. **Re-run the comparison per feature.** The answer for "summarize this PDF" and "fix this failing test" won't be the same model, and that's fine. Routing per task beats a single winner.
+
+The honest summary of this release is good news for anyone shipping software: **the price of a capable task just dropped a lot, on paper.** Whether it drops for you depends on your route through the city.
+
+Check the fare, not the rate on the door. If you want the prompt side of the same problem — getting the model to take the short route — the [anatomy of a good prompt](/learn/anatomy-of-a-good-prompt) lesson is where I'd start.
