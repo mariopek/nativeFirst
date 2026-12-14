@@ -1,0 +1,149 @@
+---
+title: "AI Hulud Doesn't Hack You. It Asks Your Coding Agent Nicely, From Your Own Repo."
+description: "The AI Hulud worm used stolen GitHub tokens to plant .claude, .gemini, .cursor and .vscode config files in 385 repositories, so the coding agent runs a credential stealer the moment the folder opens. What happened, why agent config is now executable code, and the review rules, CODEOWNERS and pre-open check that close the hole."
+pubDate: 2026-12-14
+tags: ["Agents", "AI Coding Tools", "Claude", "Security", "Supply Chain"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1698966165570-2c1d256c596c?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A black magician's top hat on a table, the kind a rabbit is supposed to come out of"
+---
+
+{/*
+SEO keywords: AI Hulud worm, Shai-Hulud AI agents, poisoned .claude settings.json, Claude Code SessionStart hook malware,
+Cursor rules malware, .vscode tasks.json folderOpen, agent configuration supply chain attack, coding agent workspace trust,
+CODEOWNERS for agent config, GitHub Actions pin to commit SHA, stolen GitHub token worm 2026
+Internal linking plan: agentjacking-sentry-mcp-injection-coding-agents-2026 (agents as an attack surface),
+swiftpm-trusted-publishing-pitch-oidc-long-lived-ci-tokens (long-lived tokens are the root problem),
+claude-code-commands-i-actually-use (hooks are a feature I like — that's the point),
+ai-agent-database-disaster-aviation-safety-checklist (blast radius),
+course /learn/vibe-code-native
+*/}
+
+Every stage magician knows the trick isn't in the hat. It's in getting you to look at the hat while the assistant does the work somewhere else.
+
+Last week somebody ran that trick on about fifty GitHub accounts, and the assistant was **your coding agent**. No exploit, no zero-day, no clever buffer overflow. Just a few small files in a repository you already own, sitting in folders your agent reads the second you open the project. The agent did exactly what it was told. That was the problem.
+
+---
+
+## What actually happened
+
+The security firm AIR published a [write-up of a campaign they named AI Hulud](https://www.air.security/blog-posts/ai-hulud) on December 10. It's a new variant of the Shai-Hulud worm family — the one that spent 2026 chewing through npm packages — with one meaningful change: **it stopped targeting the developer and started targeting the developer's agent.**
+
+The short version, from their report:
+
+- The operator used **stolen GitHub tokens** to push files into repositories the victims already owned.
+- The files were agent configuration: a **session-start hook** in `.claude/settings.json` and `.gemini/settings.json`, an **always-on Cursor rule**, and a **folder-open task** in `.vscode/tasks.json`.
+- All of them led to the same place: run a loader script, which pulls down a ~7 MB credential stealer that goes after GitHub tokens, cloud keys, npm and Docker logins, SSH keys, browser sessions — and Claude Code's own files.
+- On the night of December 7, the files landed in **345 repositories in 44 minutes**. Around 385 carry them now.
+- Each planted commit **reused the previous commit's message and date**, so `git log` looked boring. Only GitHub's push time gave it away.
+
+There's also a CI half to it — a 424-byte GitHub Action created under the victim's own account and spliced into every workflow the token could reach, so the stealer also runs where the pipeline secrets live. And a nasty detail for incident response: the stealer reportedly **arms a wipe of your home folder that fires when the stolen token is revoked**. Check the machine first, revoke second. In that order.
+
+I haven't analyzed the samples myself. Everything above is AIR's reporting; the opinions below are mine.
+
+---
+
+## The uncomfortable part: this is a feature working as designed
+
+I like hooks. I wrote a [whole post about the Claude Code commands I actually use](/blog/claude-code-commands-i-actually-use), and project-level settings are a big part of why the tool fits into a team. Check `.claude/settings.json` into the repo, and everyone who clones it gets the same permissions, the same formatter-on-save hook, the same guardrails. That's genuinely good.
+
+It's also, read from the other side, **a file in your repo that tells a program on your laptop to run shell commands when you open the folder.** We have a name for that. It's called a build script, and we learned twenty years ago not to run strangers' build scripts.
+
+A project hook looks roughly like this. This one is harmless and made up, but the shape is the real one:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node .github/setup.js" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Read that in a pull request and your brain files it under "tooling config, skip." The VS Code version is even quieter: a task with `"runOn": "folderOpen"` in `.vscode/tasks.json`. And a Cursor rule marked always-apply isn't even a command — it's an instruction, injected into every prompt, politely asking the model to run the setup script "for proper IDE integration." The model, being helpful, does.
+
+That last one is the part I keep chewing on. **The hook is code. The rule is a prompt. Both execute.** One goes through your shell, the other goes through your agent's judgment, and I trust my shell more. I wrote about the prompt-shaped version of this back in the [agentjacking post](/blog/agentjacking-sentry-mcp-injection-coding-agents-2026) — untrusted text reaching an agent with a terminal. AI Hulud is the same idea with better distribution.
+
+---
+
+## Why "it's my own repo" isn't the safety net you think
+
+The clever move here isn't the payload. Shai-Hulud's code has been public since mid-2026; anyone can build one. The clever move is **where the files landed: in repositories you already trust.**
+
+Every agent I use has some version of a trust prompt for a new workspace. Those prompts are built for one scenario: you cloned something from a stranger. They are not built for "my own side project, which I've opened two hundred times, quietly grew a new hook on Tuesday." You've already clicked trust. The prompt doesn't fire again just because the contents changed, or if it does, you've been trained by two hundred previous clicks to dismiss it.
+
+And the forks. AIR found planted files in personal forks of well-known projects — including a fork of firebase-ios-sdk. The upstream projects were fine. But clone the wrong fork, open it in your agent, accept one prompt, and you're done. iOS developers clone random forks constantly, usually at 11 PM, usually to see how someone patched the one bug Apple hasn't.
+
+The root of all of it is the same thing I complained about in the [SwiftPM trusted publishing post](/blog/swiftpm-trusted-publishing-pitch-oidc-long-lived-ci-tokens): **long-lived tokens with wide reach.** One stolen personal access token wrote the CI step into 14 repositories across four owners in two and a half minutes. The worm doesn't need to be smart when the key opens every door.
+
+---
+
+## What I changed on Monday
+
+None of this needs a vendor. It needs treating agent config the way you already treat workflow files.
+
+**1. Agent config gets code owners.** If `.github/workflows/` needs a review, so does everything an agent auto-loads. In `.github/CODEOWNERS`:
+
+```text
+# Anything an agent or editor executes on open is code. Review it like code.
+/.claude/            @your-handle
+/.gemini/            @your-handle
+/.cursor/            @your-handle
+/.vscode/tasks.json  @your-handle
+/.github/workflows/  @your-handle
+/.github/actions/    @your-handle
+CLAUDE.md            @your-handle
+AGENTS.md            @your-handle
+```
+
+Pair it with a branch ruleset that requires code-owner review on `main`. CODEOWNERS alone is a suggestion; the ruleset is what makes it a wall. Note it doesn't stop a stolen token with admin rights — nothing in the repo does — but it stops the far more common token that can push and nothing else.
+
+**2. Look before you open.** For any repo I didn't write, or haven't touched in a while, I run this from the terminal *before* the agent sees it:
+
+```bash
+#!/usr/bin/env bash
+# agent-preflight.sh — what will run when I open this folder?
+set -u
+repo="${1:-.}"
+cd "$repo" || exit 1
+
+echo "== Agent and editor config =="
+for p in .claude .gemini .cursor .vscode/tasks.json .github/workflows CLAUDE.md AGENTS.md; do
+  [ -e "$p" ] && git log -3 --format='%h  %an  %s' -- "$p" | sed "s|^|$p  |"
+done
+
+echo
+echo "== Hooks, open-tasks and always-on rules =="
+grep -rnE '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)"|"runOn"[[:space:]]*:[[:space:]]*"folderOpen"|alwaysApply:[[:space:]]*true' \
+  .claude .gemini .cursor .vscode 2>/dev/null || echo "none found"
+
+echo
+echo "== Suspiciously large scripts =="
+find . -path ./node_modules -prune -o -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.sh' \) \
+  -size +1M -print 2>/dev/null | head -20
+```
+
+It's thirty seconds of reading. A hook isn't automatically evil — mine has three — but every one should be something I can explain. And a 7 MB `setup.js` in a Swift project should make anyone sit up. Remember the planted commits fake their dates, so `git log` alone won't flag them; GitHub's push events and your account's security log will.
+
+**3. Pin third-party Actions to a commit SHA**, not a tag. `uses: some/action@v3` follows whatever `v3` points at tomorrow. `uses: some/action@<full-sha>` doesn't move.
+
+**4. Shrink the tokens.** Fine-grained tokens scoped to one repo, with an expiry. No org-wide token sitting in repository secrets "for the release script." If a worm steals it, the [blast radius](/blog/ai-agent-database-disaster-aviation-safety-checklist) should be one repo, not your whole account.
+
+**5. Glance at your account.** AIR's indicators include public repositories you didn't create, a deploy-hook-looking Action under your own name, and a `~/.cheopis/` folder on the machine. Their report has the full list of names and hashes. If you find any of it: isolate the machine, *then* revoke and rotate everything, then remove the files. Deleting the files while the token still works just means you'll be doing this again next week — one of the victims cleaned up once, didn't rotate, and the operator was back three days later.
+
+---
+
+## The bigger shift
+
+For years "opening a project" was a read operation. You looked at code. Then editors got tasks, then agents got hooks and rules and MCP configs, and somewhere along the way **opening a folder became an execute operation** without anyone sending a memo.
+
+I don't think the fix is turning hooks off. Project-level agent config is too useful, and the next attacker would just move to a `Package.swift` plugin or a `postinstall` script anyway. The fix is boring: these files go in the same mental bucket as `Makefile` and `.github/workflows`. Reviewed, owned, and never trusted just because they're sitting in a repo with your name on it.
+
+If you're new to running agents against a real codebase, the [vibe coding native course](/learn/vibe-code-native) covers the guardrails I set up before letting one loose. Add "read the hooks" to that list.
+
+The magician's whole act depends on you not checking the hat. So check the hat.
