@@ -1,0 +1,250 @@
+---
+title: "You Only Wanted to Stop One Loop. Swift Cancelled the Whole Task, Including the Save."
+description: "Swift task cancellation is permanent and covers the whole task, so cancelling the current task to stop one loop breaks the code after it. Here's the async let fix that works today, a test that catches the bug, and what SE-0568 withTaskCancellationScope would change."
+pubDate: 2026-12-15
+tags: ["Swift", "Swift Concurrency", "Swift Evolution", "Async Await", "iOS Development", "Testing"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1532883130016-f3d311140ba8?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A round red emergency pull knob against a pale wall, the kind that stops everything at once"
+---
+
+{/*
+  SEO target keywords:
+  - Swift cancel part of a task
+  - withTaskCancellationScope SE-0568
+  - withUnsafeCurrentTask cancel
+  - Swift task cancellation scope
+  - Swift cancel current task
+  - Task.isCancelled after cancel
+  - Swift structured concurrency cancellation async let
+
+  Internal linking plan:
+  - /blog/swiftui-task-cancellation-isnt-automatic: cancellation is cooperative
+  - /blog/swift-withdeadline-se-0526-network-timeout: deadlines are scopes
+  - /blog/swift-6-4-async-defer-cancellation-shield: shields, the opposite tool
+  - /blog/task-detached-breaks-isolation-inheritance-swift: why an unstructured task is the wrong boundary
+  - /learn/swiftui-in-practice-13-swift-6-concurrency: course lesson
+
+  Sources:
+  - https://github.com/swiftlang/swift-evolution/blob/main/proposals/0568-task-cancellation-scopes.md
+  - https://forums.swift.org/t/se-0568-task-cancellation-scopes/90920
+  Code samples are written, not compiled. The scope API is SPI on main only.
+*/}
+
+In *Jurassic Park*, the control room has one bad actor's mess to clean up, so they reboot everything. The phones come back, eventually. So does a small problem: the raptor fence had been working fine until somebody turned off the whole park.
+
+That's Swift task cancellation. There's one big switch, it covers the entire task, and nobody can flip it back.
+
+Usually that's what you want. It stops being what you want the moment you reach for it to stop *one part* of a function.
+
+---
+
+## The loop you can't break out of
+
+Say you're importing a file, and progress arrives through an API that runs its own loop and calls you back:
+
+```swift
+func forEachEvent(
+    in job: ImportJob,
+    _ body: (ImportEvent) -> Void
+) async
+```
+
+It keeps listening until the surrounding task is cancelled. You want to count rows, stop when the import finishes, and save a summary.
+
+But your code lives in a closure. There's no `break`. The closure doesn't throw, so you can't throw your way out either. A bit of searching turns up `withUnsafeCurrentTask`, and you write this:
+
+```swift
+struct Importer: Sendable {
+    let client: any EventClient
+    let store: any SummaryStore
+
+    func run(_ job: ImportJob) async throws {
+        var imported = 0
+
+        await client.forEachEvent(in: job) { event in
+            switch event {
+            case .rowImported:
+                imported += 1
+            case .finished:
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+
+        try await store.saveSummary(rows: imported)
+    }
+}
+```
+
+The loop stops. Lovely. Then `saveSummary` makes a network call, `URLSession` notices the task is cancelled, and it throws before the request does anything useful.
+
+**Every successful import now fails at the last step.** If somebody upstream treats cancellation as "the user left, ignore it" (and somebody usually does), you won't even see an error. The summary just isn't there.
+
+---
+
+## Cancelled means cancelled, forever
+
+There's no `uncancel()`. Once the flag is set, it stays set for the rest of that task's life.
+
+And the rest of that task's life isn't only your function. Whoever called `run` is in the same task, so they're cancelled too. A caller importing five files in a `for` loop gets one import and four confusing non-events.
+
+It's also sneaky, because [cancellation in Swift is cooperative](/blog/swiftui-task-cancellation-isnt-automatic). Code that never checks the flag carries on happily. So the bug shows up only in the parts that behave properly: `URLSession`, `Task.sleep`, anything that calls `Task.checkCancellation()`. Your best-written code is what breaks. Very motivating.
+
+The "unsafe" in `withUnsafeCurrentTask` is about not letting the task reference escape the closure. It isn't warning you about this. But I'd treat any `cancel()` inside one as a code smell until proven otherwise.
+
+---
+
+## The fix that works today: give the loop its own task
+
+Cancellation flows down, from parent to child. It never flows up. So if the loop runs in a child task, it can cancel itself all day without the parent noticing.
+
+The cheapest way to get a child task is `async let`:
+
+```swift
+struct Importer: Sendable {
+    let client: any EventClient
+    let store: any SummaryStore
+
+    func run(_ job: ImportJob) async throws {
+        async let counted = countRows(in: job)
+        let imported = await counted
+
+        try await store.saveSummary(rows: imported)
+    }
+
+    /// Cancels its own task when the import finishes.
+    /// Only ever call this as a child task.
+    private func countRows(in job: ImportJob) async -> Int {
+        var imported = 0
+
+        await client.forEachEvent(in: job) { event in
+            guard !Task.isCancelled else { return }
+
+            switch event {
+            case .rowImported:
+                imported += 1
+            case .finished:
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+
+        return imported
+    }
+}
+```
+
+An `async let` that you await on the very next line looks like a mistake. It isn't. We aren't buying concurrency here, we're buying a wall. Leave a comment, or a helpful colleague (or a helpful coding agent) will "simplify" it back into the bug.
+
+Three details matter:
+
+- **The count is returned, not captured.** The child can't mutate a local variable in the parent, and the compiler will say so.
+- **Everything crossing the wall has to be safe to send.** Here that's `ImportJob`, the client and the store.
+- **The `guard` is there on purpose.** Cancelling doesn't stop the loop instantly, so a few more events may arrive first.
+
+Don't swap the `async let` for a plain `Task { }`. That also protects the caller, but now nothing connects the two: if the user really does leave, the loop doesn't hear about it. It's a milder cousin of [the things Task.detached throws away](/blog/task-detached-breaks-isolation-inheritance-swift).
+
+### If the closure can throw, just throw
+
+Check this first, because it's simpler. If the API takes a throwing closure and passes your error straight through, you don't need cancellation at all:
+
+```swift
+private struct StopListening: Error {}
+
+do {
+    try await client.forEachEvent(in: job) { event in
+        if case .finished = event { throw StopListening() }
+        imported += 1
+    }
+} catch is StopListening {
+    // Not a failure. We got what we came for.
+}
+```
+
+It's an error used as a `break` statement, which is a bit ugly and completely fine. Just make sure the library doesn't catch errors and retry, or you've built an infinite loop with extra steps.
+
+---
+
+## A test that catches it
+
+This bug has a wonderfully simple symptom: after your function returns, the caller is cancelled. So assert that it isn't.
+
+```swift
+import Testing
+
+@Test("finishing an import leaves the caller's task alone")
+func importDoesNotCancelCaller() async {
+    let importer = Importer(
+        client: FakeEventClient(events: [.rowImported, .rowImported, .finished]),
+        store: InMemorySummaryStore()
+    )
+
+    let callerSurvived = await Task {
+        try? await importer.run(.sample)
+        return !Task.isCancelled
+    }.value
+
+    #expect(callerSurvived)
+}
+```
+
+The wrapping `Task` keeps the damage away from the test's own task. The fake client only needs to loop over an array and call the closure.
+
+Notice that an in-memory store would happily save the summary in the buggy version, because it never checks for cancellation. A test that only looked at the saved row count would pass. **Check the flag, not just the result.**
+
+---
+
+## What SE-0568 would change
+
+The Swift folks know about this one. [SE-0568, "Task cancellation scopes"](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0568-task-cancellation-scopes.md), uses nearly this exact situation as a motivating example. Its answer is a cancellable region inside a task, with no child task involved:
+
+```swift
+func run(_ job: ImportJob) async throws {
+    let imported = await withTaskCancellationScope { scope in
+        var imported = 0
+
+        await client.forEachEvent(in: job) { event in
+            guard !Task.isCancelled else { return }
+
+            switch event {
+            case .rowImported: imported += 1
+            case .finished:    scope.cancel()
+            }
+        }
+
+        return imported
+    }
+
+    // Task.isCancelled is false again here
+    try await store.saveSummary(rows: imported)
+}
+```
+
+Inside the scope, `Task.isCancelled` becomes true. Outside, nothing happened. The code stays in the same task with the same isolation, so nothing has to be sendable just to get a wall.
+
+The bigger win is probably on servers, where libraries spin up two child tasks per connection just to say "stop if the client hangs up." But the idea is the same: you needed a boundary, and the only boundary for sale came with a whole task attached.
+
+**This hasn't shipped.** The review was extended into December, and as of this morning I can't find a decision. The implementation sits on Swift's main branch behind SPI, so I haven't run any of it. Everything here is from the proposal text.
+
+---
+
+## Four things I'd remember if it lands
+
+**You can't store the scope.** It's non-escapable, so it can't live in a view model waiting for a Stop button. For that you want what you use now: keep the `Task` handle and cancel it.
+
+**`Task.isCancelled` and `someTask.isCancelled` will disagree.** The static one sees the nearest scope. The one on a task instance reports only the task itself. Use the static version, or `scope.isCancelled`.
+
+**The operation always runs.** Even if the task is already cancelled when you enter the scope, your closure still starts. Checking is your job.
+
+**It needs a new runtime.** The proposal says libraries supporting older platforms must keep their task group versions. So for an app that supports a few iOS releases back, the `async let` wall has years left in it.
+
+It also makes the family easier to keep straight. A *scope* cancels part of a task. A [deadline](/blog/swift-withdeadline-se-0526-network-timeout) is a scope that a clock cancels. A [shield](/blog/swift-6-4-async-defer-cancellation-shield) is the opposite: it hides cancellation from code that has to finish.
+
+---
+
+## What to do on Monday
+
+Search your project for `withUnsafeCurrentTask`. For every `cancel()` you find in there, ask one question: what runs in this task afterward?
+
+If the answer is "nothing, and it never will," fine. If the answer is "the caller," put a wall around it and add the test. If you want the groundwork on child tasks and isolation first, [the Swift 6 concurrency lesson](/learn/swiftui-in-practice-13-swift-6-concurrency) covers it.
+
+Turning off the whole park does stop the one thing you were worried about. Just check what else was on that circuit.
