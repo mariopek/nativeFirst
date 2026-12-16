@@ -1,0 +1,209 @@
+---
+title: "Your Recursive Swift Code Only Crashes in Debug. The become Pitch Wants Tail Calls You Can Rely On."
+description: "Swift only turns a tail call into a jump when the optimizer feels like it, so recursive state machines and parsers overflow the stack in Debug builds or after someone adds a defer. Here's the loop fix that works today, and what the new 'become' guaranteed tail call pitch would change."
+pubDate: 2026-12-16
+tags: ["Swift", "Swift Evolution", "Performance", "Debugging", "iOS Development"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1518876204695-602a80a9c6bf?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Two runners in race bibs clasping hands on a grass field, one handing over to the other"
+---
+
+{/*
+  SEO target keywords:
+  - Swift tail call optimization
+  - Swift become statement
+  - Swift guaranteed tail calls pitch
+  - Swift stack overflow recursion debug build
+  - @convention(calling: tail)
+  - Swift state machine stack overflow
+  - Swift musttail
+
+  Internal linking plan:
+  - /blog/swift-defer-scope-not-function-exit: a defer is work after the call, which kills the tail call
+  - /blog/swift-typed-throws-protocol-boundary-gotcha: become try needs the exact same thrown error type
+  - /blog/embedded-swift-existentials-discipline-2026: the benchmark in the pitch is an Embedded Swift interpreter
+  - /blog/swift-cancel-part-of-a-task-cancellation-scopes-se-0568: yesterday's Swift Evolution post, same "make the implicit thing explicit" theme
+  - /learn/debugging-with-ai: course lesson on reading crashes
+*/}
+
+There's a scene in every relay race where the runner hands over the baton and then, crucially, **stops running**. Nobody finishes a 4x100 with all four runners crossing the line in a conga formation.
+
+Swift functions don't always get that memo. A function that ends by calling another function is supposed to hand over and leave. Sometimes it does. Sometimes it stands there holding its stack frame, waiting for the callee to come back, and so does the next one, and the next, until 40,000 runners are on the track and your app dies with `EXC_BAD_ACCESS`.
+
+Which one you get depends on your build configuration. That's the bug.
+
+---
+
+## The crash that only exists in Debug
+
+Here's the shape of it. You write a small lexer as a state machine, one function per state. It's the clean way to write one:
+
+```swift
+struct Lexer {
+    let bytes: [UInt8]
+    var pos = 0
+    var tagCount = 0
+
+    mutating func lexText() {
+        while pos < bytes.count, bytes[pos] != UInt8(ascii: "<") { pos += 1 }
+        guard pos < bytes.count else { return }
+        return lexTag()
+    }
+
+    mutating func lexTag() {
+        while pos < bytes.count, bytes[pos] != UInt8(ascii: ">") { pos += 1 }
+        tagCount += 1
+        guard pos < bytes.count else { return }
+        pos += 1
+        return lexText()
+    }
+}
+```
+
+Each state does its bit and calls the next. The calls are in **tail position**: nothing happens after them. A compiler can turn each one into a plain jump and reuse the same stack frame, so the whole thing runs in constant stack space no matter how long the input is.
+
+Can. Not will.
+
+In a Release build the optimizer usually does it, and your lexer chews through a 5 MB file without blinking. In a Debug build nothing gets turned into a jump. Every state transition is a real call with a real frame. A file with enough tags walks right off the end of the stack. And on iOS that end is close: Apple's threading docs put secondary threads at 512 KB of stack, and the main thread at 1 MB. That is not many frames.
+
+So the thing crashes in the one configuration that exists for debugging. The backtrace is the same two functions repeated until Xcode gives up rendering it.
+
+---
+
+## Release isn't safe either
+
+The part that makes this nasty is how fragile the Release behavior is. The tail call quietly stops being a jump the moment the function has *anything* left to do after the call. The new pitch lists what counts:
+
+- **A `defer`.** It runs after the call, so the frame has to stay. (I wrote about [defer's scoping rules](/blog/swift-defer-scope-not-function-exit) before; this is one more way it surprises you.)
+- **A local whose release lands after the call.** You made an object, used it early, and ARC put the release at the end.
+- **A result that needs converting.** Returning `Int` from a function declared `Int?` means wrapping it after the call comes back.
+
+Any of those looks harmless in a pull request. None of them produces a warning. There is, as the pitch puts it, no way to ask the compiler whether a call was turned into a jump.
+
+So you have code whose correctness depends on an optimization you can't see, can't request, and can't test for.
+
+---
+
+## The fix that works today: stop recursing
+
+Until something changes, the honest answer is boring. Don't let the stack depth depend on the input. Make each state *return* the next state and let one loop drive:
+
+```swift
+extension Lexer {
+    enum State { case text, tag, done }
+
+    mutating func run() {
+        var state = State.text
+        while state != .done {
+            switch state {
+            case .text: state = stepText()
+            case .tag:  state = stepTag()
+            case .done: break
+            }
+        }
+    }
+
+    mutating func stepText() -> State {
+        while pos < bytes.count, bytes[pos] != UInt8(ascii: "<") { pos += 1 }
+        return pos < bytes.count ? .tag : .done
+    }
+
+    mutating func stepTag() -> State {
+        while pos < bytes.count, bytes[pos] != UInt8(ascii: ">") { pos += 1 }
+        tagCount += 1
+        guard pos < bytes.count else { return .done }
+        pos += 1
+        return .text
+    }
+}
+```
+
+This is a trampoline. Stack depth is now two frames, forever, in every build configuration. Same idea applies to walking a deep tree or a long linked structure: keep an explicit array as your stack instead of borrowing the thread's.
+
+And write the test that would have caught it, sized so the recursive version can't survive:
+
+```swift
+import Testing
+
+@Test func lexerSurvivesManyTransitions() {
+    let input = Array(String(repeating: "<a>x", count: 500_000).utf8)
+    var lexer = Lexer(bytes: input)
+    lexer.run()
+    #expect(lexer.tagCount == 500_000)
+}
+```
+
+One caveat, so you're not confused when it "fails": a stack overflow isn't a failed expectation. It takes the whole test process down. You'll see a crashed runner, not a red diamond next to a line. It's still a signal, and it's a signal in Debug, which is where your tests run.
+
+---
+
+## What the become pitch changes
+
+On December 15, Pavel Yaskevich posted a pitch on the Swift forums, co-authored with Ben Cohen: **guaranteed tail calls with a `become` statement**. I haven't run it. The implementation is described as work in progress behind a `BecomeStatements` experimental flag, and the pitch is one day old. Everything below is from reading the proposal text.
+
+The idea: `become` is `return`, except the compiler **promises** the call reuses the current frame, at every optimization level including `-Onone`. If it can't keep the promise, you get an error that says why. It never quietly falls back to a normal call.
+
+By my reading of the rules, the original lexer would just become this:
+
+```swift
+mutating func lexText() {
+    while pos < bytes.count, bytes[pos] != UInt8(ascii: "<") { pos += 1 }
+    guard pos < bytes.count else { return }
+    become lexTag()
+}
+```
+
+A method tail-calling another method on the same `self`, with the same parameters, is the case the default calling convention allows. For anything looser (different parameters, closures, a table of handlers) the pitch adds a second piece, `@convention(calling: tail)`:
+
+```swift
+typealias Handler = @convention(calling: tail) (inout Interpreter, Int) -> Int
+
+@convention(calling: tail)
+func opAdd(_ vm: inout Interpreter, _ pc: Int) -> Int {
+    vm.push(vm.pop() &+ vm.pop())
+    become handlers[vm.opcode(at: pc + 1)](&vm, pc + 1)
+}
+```
+
+That's the interpreter pattern C projects get from Clang's `musttail`. The pitch cites one number: an Embedded Swift port of the WasmKit interpreter went from 24.1 to 15.6 seconds on a ray-tracing benchmark after swapping its switch loop for `become` handlers. Their benchmark, not mine. If [Embedded Swift](/blog/embedded-swift-existentials-discipline-2026) is your thing, that's the headline.
+
+---
+
+## The rules are the feature
+
+What I like is that every silent failure from earlier turns into a compile error:
+
+- `become` with an active `defer`: error, code must run after the call.
+- `become g()` where `g` returns `Int` and you return `Int?`: error, the result would need wrapping.
+- `become try! f()` and `become try? f()`: error, both check something after the call.
+- Passing a local `var` as `inout`: error, the frame that owns it is about to vanish.
+
+That last one points at the real behavior change. **Locals are destroyed before the call, not after.** If the callee needs a value, you hand it over with a `consuming` parameter or forward one of your own parameters.
+
+Thrown errors have to match exactly too. `become try f()` only works when `f` throws the same error type as the enclosing function, because converting a concrete error into `any Error` is, again, work after the call. If you've been bitten by [typed throws at a protocol boundary](/blog/swift-typed-throws-protocol-boundary-gotcha), this will feel familiar.
+
+---
+
+## The fine print, for now
+
+A few things in the proposal that matter if you build for iPhone:
+
+- **`become try` isn't supported on AArch64 yet.** The proposal says LLVM's arm64 backend can't do `musttail` with Swift's error register, so throwing tail calls are diagnosed as unsupported until that lands. Every iPhone is arm64.
+- **No `async`.** `become` is an error in async functions. It's listed under future directions, along with property accessors.
+- **Not in initializers or deinitializers.**
+- **WebAssembly without the tail-call extension gets an error**, which kicked off the liveliest part of the thread: should there be an `#if` to check for support, or should the feature only allow what works everywhere? Joe Groff argued for the portable subset, on the grounds that nobody wants to maintain a recursive version and a loop version of the same code. I think he's right.
+
+Like [yesterday's cancellation scopes](/blog/swift-cancel-part-of-a-task-cancellation-scopes-se-0568), this is Swift taking something the compiler did implicitly and giving you a way to say it out loud.
+
+---
+
+## What to do on Monday
+
+Nothing ships because of a pitch. So:
+
+1. **Grep for recursion whose depth depends on input.** Parsers, tree walkers, state machines, anything that ends in `return someOtherFunction()`.
+2. **Convert the risky ones to a loop** with an explicit state or stack. It's less pretty and it works in Debug.
+3. **Add one big-input test** per parser. A crashed test runner is a perfectly good alarm.
+4. **Stop trusting "it works in Release."** An optimization you can't ask for is not a guarantee. When a deep-recursion crash does show up, the [debugging lesson](/learn/debugging-with-ai) covers reading a backtrace like that without scrolling through all 40,000 frames.
+
+If `become` lands, step 2 gets a nicer option. Until then, the baton handoff is your job: pass it, and get off the track.
