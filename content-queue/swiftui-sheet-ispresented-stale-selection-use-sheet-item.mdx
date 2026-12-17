@@ -1,0 +1,247 @@
+---
+title: "Your SwiftUI Sheet Opened With the Wrong Item. Two @State Variables Were Telling Two Different Stories."
+description: "Driving a SwiftUI sheet with .sheet(isPresented:) plus a separate selected-item @State lets the sheet show nil, an empty view, or the previous row. Here's why two sources of truth drift apart, why .sheet(item:) fixes it, and the two traps that come with it: onDismiss after the item is already nil, and an id change that re-presents the sheet."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["SwiftUI", "iOS Development", "Swift", "State Management", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1468779036391-52341f60b55d?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A tall stack of paper documents and folders, a few sheets slightly out of line with the rest"
+---
+
+{/*
+SEO keywords: SwiftUI sheet wrong item, sheet isPresented shows nil first time, sheet(item:) vs sheet(isPresented:),
+SwiftUI sheet stale data, SwiftUI sheet shows previous selection, sheet onDismiss item nil,
+SwiftUI sheet Identifiable re-present, enum driven sheets SwiftUI, single source of truth presentation
+Internal linking plan: swiftui-foreach-id-self-duplicate-values-wrong-row (identity drives behavior),
+swiftui-onappear-fires-every-navigation-pop (lifecycle surprises),
+swiftui-task-id-vs-onchange-cancellation-race (keying work on identity),
+swiftui-state-bindable-environment-decision-map (where state lives),
+course /learn/debugging-with-ai
+No app mention. Evergreen: no OS-version-specific claims beyond "has varied across releases".
+*/}
+
+There's a scene in every heist movie where two crew members are supposed to flip their switches at the same moment, and one of them is a beat late. The vault opens on an empty room. Nobody did anything wrong individually. They just weren't the same switch.
+
+That's what happened in a small expense app I was helping a friend with. Tap a receipt in the list, a sheet slides up with the receipt's details. Except sometimes, on the first tap after launch, the sheet slid up **empty**. Tap a second receipt, and the sheet showed the *first* one. The bug report said "the details screen is haunted," which was fair.
+
+The code looked completely reasonable. That's always the worst kind.
+
+---
+
+## The code that looks fine
+
+```swift
+struct ReceiptList: View {
+    let receipts: [Receipt]
+    @State private var selected: Receipt?
+    @State private var showDetails = false
+
+    var body: some View {
+        List(receipts) { receipt in
+            Button(receipt.merchant) {
+                selected = receipt
+                showDetails = true
+            }
+        }
+        .sheet(isPresented: $showDetails) {
+            if let selected {
+                ReceiptDetail(receipt: selected)
+            } else {
+                Text("Nothing selected")   // you will see this. You will be confused.
+            }
+        }
+    }
+}
+```
+
+Two pieces of state. One says *whether* the sheet is up. The other says *what* it's showing. The button sets both, in the right order, in the same closure. What could drift?
+
+**Everything, because they're two switches.** SwiftUI is never promised to build the sheet's content at the moment you think. The content closure is stored by the `.sheet` modifier and called when SwiftUI decides to present or update the sheet. Which value of `selected` it sees depends on which `body` evaluation produced the closure it's holding and whether anything made SwiftUI rebuild it afterward.
+
+The usual explanation for the "empty on first tap" variant is that `body` never reads `selected` outside the sheet closure. So `selected` isn't a dependency of the view, changing it doesn't by itself trigger a fresh `body`, and the presented closure can be one built against the old `nil`. I'll be honest: I haven't traced SwiftUI's internals to prove that's the exact mechanism, and the symptom has come and gone across iOS releases. That's kind of the point. **If correctness depends on render timing you don't control, it's not correct, it's lucky.**
+
+The tell-tale test: add `let _ = selected` at the top of `body` and the bug often disappears. That isn't a fix. It's a confession that the code relied on a dependency it never declared.
+
+---
+
+## The fix: one switch
+
+`.sheet(item:)` collapses both pieces of state into one. The sheet is up **if and only if** there's an item, and the content closure *receives* the item as a parameter instead of reaching out to grab it.
+
+```swift
+struct ReceiptList: View {
+    let receipts: [Receipt]
+    @State private var selected: Receipt?
+
+    var body: some View {
+        List(receipts) { receipt in
+            Button(receipt.merchant) {
+                selected = receipt
+            }
+        }
+        .sheet(item: $selected) { receipt in
+            ReceiptDetail(receipt: receipt)
+        }
+    }
+}
+```
+
+No optional unwrapping in the content, no "Nothing selected" placeholder, no impossible state where the sheet is up with nothing in it. The value that decides presentation and the value that's displayed are **the same value**, so they can't disagree.
+
+It needs `Receipt: Identifiable`, which it probably already is if you're using it in a `List`. If it isn't, don't reach for a hack — give it a real stable ID. If you've read my post on [`ForEach(items, id: \.self)` deleting the wrong row](/blog/swiftui-foreach-id-self-duplicate-values-wrong-row), you already know what happens when identity is an afterthought.
+
+That's the whole bug. But `sheet(item:)` has two traps of its own, and I walked into both within a week.
+
+---
+
+## Trap one: onDismiss runs after the item is gone
+
+I wanted to save a "last viewed" timestamp when the sheet closed:
+
+```swift
+.sheet(item: $selected, onDismiss: {
+    // selected is already nil here
+    analytics.viewed(selected?.id)   // logs nil. Every time.
+}) { receipt in
+    ReceiptDetail(receipt: receipt)
+}
+```
+
+By the time `onDismiss` runs, SwiftUI has already written `nil` back through the binding. That's how it knows the sheet is dismissed. So the item you wanted to talk about is gone.
+
+Two clean ways out. Do the work **inside the sheet**, where the item still exists:
+
+```swift
+.sheet(item: $selected) { receipt in
+    ReceiptDetail(receipt: receipt)
+        .onDisappear { analytics.viewed(receipt.id) }
+}
+```
+
+Or, if it really belongs to the parent, remember what you presented:
+
+```swift
+@State private var selected: Receipt?
+@State private var lastPresentedID: Receipt.ID?
+
+// in the button:
+selected = receipt
+lastPresentedID = receipt.id
+
+// on the sheet:
+.sheet(item: $selected, onDismiss: {
+    if let id = lastPresentedID { analytics.viewed(id) }
+    lastPresentedID = nil
+}) { receipt in
+    ReceiptDetail(receipt: receipt)
+}
+```
+
+I prefer the first. Work that's about the receipt lives next to the receipt.
+
+---
+
+## Trap two: change the id, get a new sheet
+
+The detail sheet let you edit the receipt. On save, I replaced `selected` with the server's response so the sheet showed fresh data:
+
+```swift
+selected = try await api.update(receipt)
+```
+
+The sheet **dismissed and slid back up**. Full animation, both directions. It looked like a glitch, and in a sense it was one I'd asked for.
+
+`sheet(item:)` watches the item's *identity*. A different `id` means a different item, which means a different sheet: dismiss the old one, present the new one. My backend was returning a new `id` for the updated receipt version (don't ask, it was a versioned table, and yes, I've since had words with it). If your IDs are stable, a value change with the same `id` just updates the content in place.
+
+The lesson isn't about my backend. It's that **the `id` is the sheet's identity**, the same way it's a row's identity in `ForEach` and a task's identity in [`.task(id:)`](/blog/swiftui-task-id-vs-onchange-cancellation-race). Use a stable domain ID. Never `UUID()` computed on the fly, never a hash of the contents, never anything that changes when the user edits a field.
+
+And if the sheet edits the item, it usually shouldn't write back to the presenting binding at all. Hand it a model it can mutate, or a closure to call on save, and let the parent update its list.
+
+---
+
+## Several sheets? Use an enum, not three booleans
+
+The other place two-switch state breeds is screens with multiple sheets:
+
+```swift
+@State private var showDetails = false
+@State private var showFilter = false
+@State private var showExport = false
+```
+
+Three booleans means eight possible states, and only four of them make sense. Set two to `true` in the same update and SwiftUI presents one and quietly ignores the other (or complains in the console, depending on the release). A single optional enum makes the bad states unrepresentable:
+
+```swift
+enum ReceiptSheet: Identifiable {
+    case details(Receipt)
+    case filter
+    case export([Receipt])
+
+    var id: String {
+        switch self {
+        case .details(let r): "details-\(r.id)"
+        case .filter: "filter"
+        case .export: "export"
+        }
+    }
+}
+
+@State private var sheet: ReceiptSheet?
+
+// ...
+.sheet(item: $sheet) { sheet in
+    switch sheet {
+    case .details(let receipt): ReceiptDetail(receipt: receipt)
+    case .filter: FilterView()
+    case .export(let receipts): ExportView(receipts: receipts)
+    }
+}
+```
+
+One modifier, one source of truth, and the compiler makes you handle every case. Note the `id` includes the receipt's ID for `.details`, so switching from one receipt to another re-presents, which is what you want. `.export` uses a constant, so refreshing the list while the export sheet is up doesn't bounce it.
+
+---
+
+## A test that pins it down
+
+You can't easily snapshot "the sheet showed the wrong thing" in a unit test. You can test the thing that actually matters: **presentation state is one value, and it carries the right item**. Pull the selection logic into a small model and test that:
+
+```swift
+import Testing
+
+@Observable
+final class ReceiptListModel {
+    var sheet: ReceiptSheet?
+
+    func didTap(_ receipt: Receipt) {
+        sheet = .details(receipt)
+    }
+}
+
+@Test func tappingPresentsTheTappedReceipt() {
+    let model = ReceiptListModel()
+    let coffee = Receipt(id: "r1", merchant: "Coffee")
+    let books = Receipt(id: "r2", merchant: "Books")
+
+    model.didTap(coffee)
+    model.didTap(books)
+
+    guard case .details(let shown) = model.sheet else {
+        Issue.record("Expected a details sheet")
+        return
+    }
+    #expect(shown.id == "r2")
+}
+```
+
+It looks almost too simple. That's because the bug lived in the gap *between* two variables, and once there's only one variable, there's no gap left to test.
+
+---
+
+## The takeaway
+
+Whenever you catch yourself writing two `@State` properties that must change together, stop. One of them is probably derived from the other, and SwiftUI was never asked to keep them in sync. It just usually did, the way the second crew member usually flips the switch on time.
+
+Same idea runs through [where state should live in the first place](/blog/swiftui-state-bindable-environment-decision-map) and why [`.onAppear` isn't the lifecycle hook you think](/blog/swiftui-onappear-fires-every-navigation-pop): SwiftUI rewards you for describing *what is true*, not *what to do in which order*. And if a bug like this one shows up and refuses to reproduce on demand, the habits in [debugging with AI](/learn/debugging-with-ai) are a good way to get it cornered.
+
+One switch. Then the vault's never empty.
