@@ -1,0 +1,216 @@
+---
+title: "I Tapped Delete. SwiftUI Also Tapped Favorite. Two Buttons in One List Row Share One Tap."
+description: "Put two Buttons in a SwiftUI List or Form row with the default button style and a tap anywhere in the row fires both actions. Here's why the row swallows the tap, the one-modifier fix with .buttonStyle(.borderless), how it interacts with NavigationLink, and when swipe actions are the better answer."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["SwiftUI", "iOS Development", "Swift", "List", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1477083674134-3f8aff18ad3a?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Two doorbell buttons mounted side by side on a wall"
+---
+
+{/*
+SEO keywords: swiftui list two buttons both fire, swiftui button in list row tap whole row,
+swiftui form multiple buttons same row, buttonStyle borderless list, swiftui list row button action fires twice,
+swiftui navigationlink and button in same row, swiftui swipeActions instead of row buttons
+Internal linking plan: swiftui-foreach-id-self-duplicate-values-wrong-row (the other "wrong row" bug),
+swiftui-sheet-ispresented-stale-selection-use-sheet-item (row taps that open sheets),
+preferencekey-child-to-parent-swiftui (passing row actions up),
+swiftui-onappear-fires-every-navigation-pop (List + navigation surprises),
+course /learn/debugging-with-ai
+No app mention. Evergreen: no OS-version-specific claims beyond "List and Form rows".
+*/}
+
+There's a sitcom bit where someone installs two doorbells on the same door, and every visitor rings both, and the whole house shows up at once. I built that by accident in SwiftUI. The doorbells were a heart button and a trash can, and the house was my user's data.
+
+The bug report was one line: "I tapped favorite and the item disappeared." Which is a great sentence to read with your first coffee. Favorite doesn't delete things. I checked. Favorite toggles a boolean. Delete deletes. They are two different buttons, with two different closures, sitting two different places on the screen.
+
+**And one tap was running both of them.**
+
+---
+
+## The row that ate my buttons
+
+Here's roughly what the row looked like. Nothing exotic:
+
+```swift
+struct ItemRow: View {
+    let item: Item
+    let onFavorite: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack {
+            Text(item.name)
+            Spacer()
+            Button(action: onFavorite) {
+                Image(systemName: item.isFavorite ? "heart.fill" : "heart")
+            }
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+            }
+        }
+    }
+}
+
+struct ItemList: View {
+    @State private var items: [Item] = Item.samples
+
+    var body: some View {
+        List(items) { item in
+            ItemRow(
+                item: item,
+                onFavorite: { toggleFavorite(item) },
+                onDelete: { items.removeAll { $0.id == item.id } }
+            )
+        }
+    }
+
+    private func toggleFavorite(_ item: Item) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].isFavorite.toggle()
+    }
+}
+```
+
+In a `VStack`, this behaves perfectly. Each icon is its own little tap target. Put the exact same row inside a `List` (or a `Form`, same story) and the behavior changes: **the whole row turns into one big tap target, and tapping it runs every button in the row.** Tap the heart, both actions fire. Tap the name text on the left, which isn't a button at all, both actions fire.
+
+The heart toggled, then the trash ran, and the row vanished. From the user's chair, favorite deletes things.
+
+---
+
+## Why List does this
+
+A `Button` doesn't decide how it looks or how it takes taps by itself. Its style does. The default style is `.automatic`, which means "whatever is right for where I am." And "where I am" matters a lot here.
+
+Inside a `List` row, the automatic style makes the button behave like a list row button: the row highlights when you press it, and the tap area is the row, not the label. That's exactly what you want in Settings-style UI, where one row is one action. "Sign Out." "Clear Cache." Tap anywhere on the row, it happens.
+
+The design assumes **one button per row**. Put two in, and both of them claim the row. SwiftUI doesn't pick a winner. It hands the tap to everyone who asked for it.
+
+It's the kind of default that's right ninety percent of the time and baffling the other ten. In the moment it really does look like a bug in your code, so you go hunting for one, and there isn't one.
+
+What made me lose twenty minutes was that I went looking in the wrong place. I added a `print` in `onDelete`, saw it fire on a favorite tap, and assumed I'd wired the closures wrong. Swapped them around. Re-read the call site three times. The wiring was fine. The row was the problem, and nothing in the code says "row."
+
+---
+
+## The fix is one modifier per button
+
+Give each button an explicit style that doesn't do the row thing:
+
+```swift
+HStack {
+    Text(item.name)
+    Spacer()
+    Button(action: onFavorite) {
+        Image(systemName: item.isFavorite ? "heart.fill" : "heart")
+    }
+    .buttonStyle(.borderless)
+
+    Button(role: .destructive, action: onDelete) {
+        Image(systemName: "trash")
+    }
+    .buttonStyle(.borderless)
+}
+```
+
+With `.borderless`, each button only responds to taps on its own label. Tapping the heart toggles favorite. Tapping the trash deletes. Tapping the name does nothing, which is honestly the correct amount of things for a label to do.
+
+You can also put the style on the container, since button styles flow down the environment:
+
+```swift
+HStack {
+    // ...both buttons...
+}
+.buttonStyle(.borderless)
+```
+
+`.plain` works too if you don't want the tint color on the icons. The point isn't which style you pick. The point is **picking one on purpose instead of letting `.automatic` pick the row style for you.**
+
+One thing that catches people: the style has to be on the buttons (or an ancestor of them inside the row). Putting `.buttonStyle(.borderless)` on the `List` itself also flows down, which is fine, but it then applies to every button in every row, including that one single-action row you actually wanted to be fully tappable. I'd rather scope it to the row that needs it.
+
+---
+
+## NavigationLink in the same row
+
+The usual reason to have buttons in a row is that the row also navigates somewhere. Tap the row, see the detail. Tap the heart, favorite it, stay put.
+
+```swift
+NavigationStack {
+    List(items) { item in
+        NavigationLink(value: item) {
+            ItemRow(
+                item: item,
+                onFavorite: { toggleFavorite(item) },
+                onDelete: { delete(item) }
+            )
+        }
+    }
+    .navigationDestination(for: Item.self) { item in
+        ItemDetail(item: item)
+    }
+}
+```
+
+Without explicit styles on the inner buttons, you get the same pile-up, now with a navigation push added to the mix. With `.borderless` on the heart and the trash, the buttons keep their own taps and the rest of the row still navigates. That's the behavior people mean when they say "a row with a button in it," and it's one modifier away.
+
+If you also need the row to respond to a tap without navigating (select it, expand it, whatever), resist adding an `onTapGesture` to the whole `HStack`. A tap gesture on the container competes with the buttons inside it. Make the main part of the row its own `Button` with its own `.borderless` style, and let it be one more tap target among equals.
+
+---
+
+## Sometimes the real fix is fewer buttons
+
+Here's the less fun part. After I fixed the tap, I looked at the row again and asked why the trash can was there at all.
+
+A destructive action sitting two centimeters from a harmless one, on every row, with no confirmation, is a tap waiting to happen even when SwiftUI routes it correctly. iOS already has a place for "delete this row," and users already know where it is:
+
+```swift
+List(items) { item in
+    ItemRow(item: item, onFavorite: { toggleFavorite(item) })
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                delete(item)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                toggleFavorite(item)
+            } label: {
+                Label("Favorite", systemImage: "heart")
+            }
+            .tint(.pink)
+        }
+}
+```
+
+Buttons inside `swipeActions` are handled by the swipe UI, not the row, so the one-tap-fires-everything problem simply doesn't exist there. Delete moves behind a deliberate gesture, which is where it belonged in the first place. I kept the heart in the row because favoriting is cheap and reversible. The trash can went.
+
+The rule I use now: **at most one inline action per row, and never the destructive one.** If you need more, that's what swipe actions and context menus are for.
+
+---
+
+## Catch it before your users do
+
+This is hard to catch with a unit test, because there's no bug in any function. Both closures do exactly what they say. The bug is in how a container routes a touch, and you only see it by touching.
+
+So I do two cheap things now.
+
+**Put a log in every row action during development.** One line per closure, something like `print("favorite", item.id)` and `print("delete", item.id)`. Tap around a new list once. If one tap prints two lines, you have this bug. Takes a minute, and it's the minute I didn't spend before shipping.
+
+**Grep for it.** Any file that has a `List` or `Form` and more than one `Button` in a row-sized view is a candidate. I search for `Button(` in files that also contain `List {` or `List(` and check whether each row has explicit button styles. It's crude. It found two more rows in the same app.
+
+If you're pairing with an AI assistant on SwiftUI layouts, it's worth telling it about this explicitly. Generated row code tends to drop two `Button`s into an `HStack` without a style, because that's what works in every other container. The habit of asking "where does this view live, and what does that container do to taps" is the same one I lean on in [/learn/debugging-with-ai](/learn/debugging-with-ai): the bug is rarely in the line you're staring at.
+
+---
+
+## The short version
+
+- In a `List` or `Form` row, a `Button` with the default `.automatic` style claims the **whole row** as its tap area.
+- Two such buttons in one row means one tap fires **both** actions.
+- Fix: `.buttonStyle(.borderless)` or `.plain` on the buttons, or on the row's container.
+- With a `NavigationLink` row, borderless inner buttons keep their own taps and the rest of the row still navigates.
+- Move destructive actions into `swipeActions` and keep at most one inline action per row.
+
+List rows have a few of these container surprises. If you've ever had SwiftUI delete the wrong row when two items were equal, that's [the `ForEach(id: \.self)` identity bug](/blog/swiftui-foreach-id-self-duplicate-values-wrong-row), a cousin of this one. If your row opens a sheet and the sheet shows the wrong item, [`.sheet(item:)` is the fix](/blog/swiftui-sheet-ispresented-stale-selection-use-sheet-item). If a row action has to report something back up to a parent that isn't the list, [a binding often isn't the right tool](/blog/preferencekey-child-to-parent-swiftui). And if `onAppear` on a row keeps firing when you pop back from detail, [that's expected too](/blog/swiftui-onappear-fires-every-navigation-pop).
+
+Two doorbells, one door. Pick which one rings.
