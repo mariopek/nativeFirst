@@ -1,0 +1,225 @@
+---
+title: "I Picked a Different Note. The Editor Kept Showing the Old One. @State Only Reads Its Initial Value Once."
+description: "Initialize a SwiftUI @State from an init parameter and it works the first time, then ignores every new value the parent passes in. Here's why State(initialValue:) is a one-time seed, why assigning self.title in init does nothing, and four fixes: .id(), editing the model directly, a draft keyed on identity, and not storing it at all."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["SwiftUI", "iOS Development", "Swift", "State Management", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1600642716821-7fd33f57a11d?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A red and white 'Hello, my name is' sticker with the name Rock written on it"
+---
+
+{/*
+SEO keywords: swiftui state initial value ignored, State(initialValue:) not updating,
+swiftui state not updating when parameter changes, swiftui editor shows old value,
+navigationsplitview detail stale state, swiftui init state from parameter,
+swiftui draft editing pattern, onChange initial true, swiftui .id reset state
+Internal linking plan: swiftui-view-identity-state-reset-bug (the mirror-image bug: state resetting),
+swiftui-sheet-ispresented-stale-selection-use-sheet-item (another "two sources of truth" bug),
+swiftui-task-id-vs-onchange-cancellation-race (onChange vs task(id:)),
+observableobject-to-observable-migration-stateobject-autoclosure-gotcha (@State init runs every time),
+course /learn/swiftui-foundations-06-state-and-binding
+No app mention. Evergreen: no OS-version news, applies to any SwiftUI app on iOS 17+.
+*/}
+
+I went to a meetup once where the organizers had pre-printed name tags. Mine said "Marco." I corrected it with a pen, and for the rest of the evening people read the printed name, glanced at the scribble, and called me Marco anyway. **The first value had already won.**
+
+A week later I shipped the same bug in SwiftUI. A notes app with a split view: list of notes on the left, an editor on the right. Tap "Groceries," the editor shows "Groceries." Tap "Work," and the editor... still shows "Groceries." The title bar said Work. The text field didn't agree.
+
+The editor looked perfectly reasonable, too:
+
+```swift
+struct NoteEditor: View {
+    let note: Note
+    @State private var title: String
+
+    init(note: Note) {
+        self.note = note
+        _title = State(initialValue: note.title)
+    }
+
+    var body: some View {
+        TextField("Title", text: $title)
+            .navigationTitle(note.title)
+    }
+}
+```
+
+The navigation title updated because it reads `note` directly. The text field didn't, because it reads `title`, and `title` had stopped listening to me.
+
+---
+
+## @State's Initial Value Is a Seed, Not a Feed
+
+Here's the thing the name `initialValue` is trying very politely to tell you. SwiftUI stores `@State` outside your view struct, tied to that view's **identity**: its type and its position in the hierarchy. The struct itself is disposable. SwiftUI rebuilds it whenever the parent's body runs, which can be dozens of times a second.
+
+So `init(note:)` really does run again when I pick "Work." It really does build a fresh `State(initialValue: "Work")`. And SwiftUI looks at it, sees that this identity already has storage, and throws the new seed away. **The initial value is only read the first time storage is created.** After that, the stored value wins, forever, or at least until the view's identity changes.
+
+That's not a bug in SwiftUI. That's the whole point of `@State`. If every parent re-render reset your view's state to the init argument, typing into a text field would be impossible, since every keystroke that caused a parent update would wipe it.
+
+The reason it bites in a split view is that the detail column is the **same view, in the same place**, just with a different argument. Push a new screen onto a `NavigationStack` and you get a new identity per push, so you never notice. Swap the content of a detail pane, an inspector, or an editor that sits below a list, and the identity never changes. Neither does the state.
+
+It's the mirror image of [state resetting when you didn't want it to](/blog/swiftui-view-identity-state-reset-bug). Same rule, opposite symptom.
+
+---
+
+## The Version That Fails Even Faster
+
+There's a sibling bug that's worth knowing because it looks even more innocent:
+
+```swift
+struct NoteEditor: View {
+    let note: Note
+    @State private var title = ""
+
+    init(note: Note) {
+        self.note = note
+        self.title = note.title   // looks fine, does nothing useful
+    }
+    // ...
+}
+```
+
+This one shows an empty field on the *first* note too. Writing to `self.title` in `init` goes through the wrapper's setter before SwiftUI has installed any storage for this view, so the value has nowhere to go. When SwiftUI does create the storage, it uses the declared default, `""`. If you really want to seed state from an init argument, it has to be `_title = State(initialValue:)`. And even then, you've now read this far, so you know it's a seed.
+
+The `@Observable` flavor has the same shape. `@State private var model = EditorModel(note: note)` builds a brand-new `EditorModel` every time the parent re-renders, then SwiftUI keeps the first one and discards the rest. If that init does real work, you pay for it on every render. I covered the cost side of that in [the @StateObject to @Observable migration post](/blog/observableobject-to-observable-migration-stateobject-autoclosure-gotcha).
+
+---
+
+## Fix 1: Give It a New Identity With .id()
+
+If the editor should behave as if it's a brand-new view for each note, say so:
+
+```swift
+NavigationSplitView {
+    NoteList(selection: $selectedID)
+} detail: {
+    if let note = store.note(id: selectedID) {
+        NoteEditor(note: note)
+            .id(note.id)
+    }
+}
+```
+
+When `note.id` changes, SwiftUI tears down the old editor and builds a new one, with fresh storage seeded from the new note. It's one line and it's honest about what you want.
+
+The catch is that it resets *everything* inside: scroll position, focus, any in-flight `.task`, any animation state. For an editor, that's usually exactly right. For a big complex detail view where you only wanted one field to follow the selection, it's a sledgehammer. Also make sure the id is stable. `.id(UUID())` in a body rebuilds the view on every render, which is a performance bug dressed up as a fix.
+
+---
+
+## Fix 2: Don't Copy It. Edit the Model.
+
+Half the time the `@State` copy shouldn't exist. If `Note` is an `@Observable` class, the editor can just bind to it:
+
+```swift
+@Observable
+final class Note: Identifiable {
+    let id = UUID()
+    var title: String
+    init(title: String) { self.title = title }
+}
+
+struct NoteEditor: View {
+    @Bindable var note: Note
+
+    var body: some View {
+        TextField("Title", text: $note.title)
+            .navigationTitle(note.title)
+    }
+}
+```
+
+There's only one source of truth, so there's nothing to go stale. This was my actual fix for the notes app, and it deleted more code than it added. If you spot two variables that are supposed to hold "the same thing," you've found the bug before it happens, which is the same lesson [the wrong-item sheet bug](/blog/swiftui-sheet-ispresented-stale-selection-use-sheet-item) taught me a week earlier. Apparently I need to learn it more than once.
+
+---
+
+## Fix 3: A Draft, Reloaded When the Identity Changes
+
+Sometimes the copy is the feature. A form with Save and Cancel *needs* a draft, because Cancel means "throw my edits away" and you can't throw away edits you already wrote into the model.
+
+Then sync the draft explicitly, and key the sync on the **id**, not the value:
+
+```swift
+struct NoteEditor: View {
+    let note: Note
+    let onSave: (String) -> Void
+    @State private var draft = ""
+
+    var body: some View {
+        Form {
+            TextField("Title", text: $draft)
+            Button("Save") { onSave(draft) }
+                .disabled(draft == note.title)
+        }
+        .onChange(of: note.id, initial: true) {
+            draft = note.title
+        }
+    }
+}
+```
+
+`initial: true` (iOS 17 and later) runs the closure on first appearance too, so you don't need the `State(initialValue:)` dance at all. Keying on `note.id` matters: if you watched `note.title` instead, a background sync that touched the title would silently overwrite whatever the user was halfway through typing. That's a much worse bug than the one we started with, because it eats input.
+
+If loading the draft is async (fetching the full body from disk, say), reach for `.task(id: note.id)` instead, which also cancels the previous load when the selection changes. I wrote up [why that difference matters](/blog/swiftui-task-id-vs-onchange-cancellation-race) when an `onChange` version raced itself.
+
+---
+
+## Fix 4: Don't Store It at All
+
+The last fix is the one people skip. If the "state" is really derived from the input, compute it:
+
+```swift
+// Before: @State private var wordCount: Int, seeded in init
+// After:
+private var wordCount: Int {
+    note.body.split(whereSeparator: \.isWhitespace).count
+}
+```
+
+`@State` is for things the view *owns*: whether a disclosure group is expanded, what's in a search field, a draft. Anything you can compute from your inputs doesn't belong there, and putting it there is how you end up with a value that's correct on the first render and wrong on every one after.
+
+---
+
+## Testing the Part You Can Test
+
+You can't easily unit test "SwiftUI kept my state," but you can test the rule your draft follows if you pull it into a tiny value type:
+
+```swift
+struct Draft: Equatable {
+    private(set) var sourceID: UUID?
+    var text = ""
+
+    mutating func load(id: UUID, text: String) {
+        guard id != sourceID else { return }   // same note: keep the user's edits
+        sourceID = id
+        self.text = text
+    }
+}
+```
+
+```swift
+import Testing
+import Foundation
+
+@Test func switchingNotesReloadsTheDraft() {
+    var draft = Draft()
+    let groceries = UUID(), work = UUID()
+
+    draft.load(id: groceries, text: "Groceries")
+    draft.text = "Groceries + milk"
+    draft.load(id: groceries, text: "Groceries")   // re-render, same note
+    #expect(draft.text == "Groceries + milk")
+
+    draft.load(id: work, text: "Work")             // different note
+    #expect(draft.text == "Work")
+}
+```
+
+The view then calls `draft.load(id:text:)` from `.onChange(of: note.id, initial: true)`, and the behavior that matters, "keep edits on re-render, reload on selection change," lives somewhere a test can reach it.
+
+---
+
+## The Rule I Wrote on a Sticky Note
+
+**`@State` is memory, not a mirror.** It remembers what it was first told and ignores the parent after that, because that's the job. Whenever I write `State(initialValue:)` with an init argument now, I stop and ask which of the four I actually meant: a new view per item (`.id`), the model itself (`@Bindable`), a draft with an explicit reload, or nothing at all.
+
+If you want the longer tour of who owns which piece of state, the [state and binding lesson](/learn/swiftui-foundations-06-state-and-binding) in the SwiftUI Foundations course walks through it from scratch. It would have saved me an evening, and one meetup's worth of being called Marco.
