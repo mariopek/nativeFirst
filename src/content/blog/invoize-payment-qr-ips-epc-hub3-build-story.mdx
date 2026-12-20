@@ -1,0 +1,200 @@
+---
+title: "Your Client Retyped 18 Digits From Your PDF and Paid the Wrong Account. So Invoize Prints the Payment Instead."
+description: "A build story from Invoize, our invoicing app for iPhone, iPad and Mac: why every invoice should carry a scannable payment code, how NBS IPS QR (Serbia), SEPA GiroCode / EPC QR and Croatian HUB3 PDF417 payloads actually work, the mod-97 checksums behind them, and the Swift code that builds an IPS QR string."
+pubDate: 2026-12-20
+tags: ["App Spotlight", "Invoize", "Swift", "Payments", "QR Codes"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1531347334762-59780ece5c76?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Invoice paperwork on a desk, the kind someone has to retype into a banking app"
+---
+
+{/*
+SEO keywords: NBS IPS QR Swift, IPS QR kod format, SEPA GiroCode EPC QR payload, EPC069-12,
+HUB3 PDF417 barcode, payment QR code on invoice, Serbian bank account mod 97 checksum,
+IBAN mod-97 validation Swift, invoice app iOS payment code, Invoize build story
+
+Internal links: /blog/why-we-built-invoize, /blog/decimal-from-double-literal-imprecision-swift,
+/blog/decimal-separator-locale-string-format-swift-bug,
+/blog/swift-6-2-strict-concurrency-migration-invoize-before-after,
+course: /learn/accessibility-and-localization
+CTA (one, at the end): /apps/invoize + App Store
+*/}
+
+A client of mine once paid an invoice into an account that didn't exist. Not a scam, not a hacker. He opened my PDF on his laptop, opened his banking app on his phone, and retyped an 18-digit account number with his thumb.
+
+He swapped two digits. The bank bounced the payment four days later, he emailed me an apologetic screenshot, and I spent a week being the guy who chases money politely.
+
+Here's the thing that bugged me: **the invoice was perfect.** Right amount, right account, nice typography. And it still failed at the only job it actually has, which is getting someone to send you money without friction.
+
+---
+
+## The invoice is a handoff, not a document
+
+Think of an invoice as a relay baton. You did the work, you hand over a piece of paper, and the other runner has to carry it into a completely different app. Every field they retype by hand is a chance to drop the baton.
+
+Most of Europe already solved this. Your phone's banking app can scan a code and fill in recipient, account, amount and reference in one go. Serbia has **NBS IPS QR**. Germany, Austria and most of SEPA have **GiroCode** (the EPC QR). Croatia has **HUB3**, which isn't even a QR code, it's a PDF417 barcode, because of course it is.
+
+So the obvious fix was: print the payment, not just the description of the payment.
+
+That fix went into [Invoize](/apps/invoize), the invoicing app I build for iPhone, iPad and Mac. Yes, it's ours, and yes, this is a post about it. But the interesting part isn't "app has QR code." It's that there are three standards, three wire formats, and roughly a dozen ways to produce a code that looks fine and scans into garbage.
+
+---
+
+## Three standards, three personalities
+
+Here's what the payloads actually look like. This is the part nobody explains in one place.
+
+**NBS IPS QR (Serbia, RSD)** is pipe-delimited key:value pairs:
+
+```
+K:PR|V:01|C:1|R:160000000012345678|N:Studio Primer PR
+Bulevar 1
+Beograd|I:RSD12500,00|SF:221|S:Faktura 2026-042|RO:002026-042
+```
+
+`K:PR` means "payment request," `R` is the 18-digit account, `N` is the recipient (up to 70 characters, newlines allowed), `I` is currency plus amount, `SF` is the payment code, `S` is the purpose (35 characters), and `RO` is the reference with a two-digit model prefix.
+
+Notice the amount: `12500,00`. **A comma.** Hold that thought.
+
+**SEPA GiroCode (EPC QR)** is newline-delimited positional fields, no keys at all:
+
+```
+BCD
+002
+1
+SCT
+COBADEFFXXX
+Studio Primer
+DE89370400440532013000
+EUR125.00
+
+
+Invoice 2026-042
+```
+
+Service tag, version, character set (`1` is UTF-8), `SCT` for SEPA Credit Transfer, BIC, name, IBAN, amount. Two empty lines for purpose code and structured reference, then free text. Here the amount uses **a dot.** Position is everything; drop one empty line and every field after it shifts by one.
+
+**HUB3 (Croatia, EUR)** is also newline-delimited, but the amount is in cents, zero-padded to 15 digits:
+
+```
+HRVHUB30
+EUR
+000000000012500
+```
+
+...followed by payer and recipient name/address lines with their own hard character limits, the IBAN, a reference model like `HR00`, a purpose code, and a description. Then all of that gets encoded as PDF417 with nine data columns and error correction level 4, because that's what Croatian mobile banking apps expect to scan.
+
+Three standards. Comma, dot, and integer cents. Pipes, positional lines, and fixed widths. I was not having a relaxing month.
+
+---
+
+## What I got wrong first
+
+**The decimal separator.** My first IPS builder formatted the amount with the user's locale. On my phone, set to English, that produced `12500.00`. On a Serbian-locale phone it produced `12.500,00`, with a grouping separator the spec doesn't want. Neither is right. The spec wants exactly two decimals, a comma, and no grouping, regardless of what language the person who made the invoice speaks.
+
+I've [written about locale-dependent number formatting before](/blog/decimal-separator-locale-string-format-swift-bug), and I still walked into it. The fix is to stop asking the locale for opinions entirely:
+
+```swift
+import Foundation
+
+/// IPS wants "RSD" + amount with exactly two decimals, a comma, no grouping.
+func ipsAmount(_ amount: Decimal) -> String {
+    let formatted = amount.formatted(
+        .number
+            .precision(.fractionLength(2))
+            .grouping(.never)
+            .locale(Locale(identifier: "en_US_POSIX"))
+    )
+    return "RSD" + formatted.replacingOccurrences(of: ".", with: ",")
+}
+
+// ipsAmount(12500)    -> "RSD12500,00"
+// ipsAmount(1234.5)   -> "RSD1234,50"
+```
+
+Format in a locale that never changes, then swap the one character the spec cares about. And the amount is a `Decimal` from the start, because [a `Double` will eventually give you a one-cent discrepancy](/blog/decimal-from-double-literal-imprecision-swift) and an accountant will eventually ask you about it.
+
+**The pipe in the company name.** IPS uses `|` as a field separator. Somebody, somewhere, has a business called "Design | Code d.o.o." and the moment they type it in, the payload has an extra field and the bank app rejects the whole code. Now every free-text field gets its pipes replaced with spaces before it goes anywhere near the payload.
+
+**The account number with dashes.** Serbian accounts are usually written as `160-12345678-90`: a 3-digit bank code, a body of up to 13 digits, and a 2-digit check. The QR wants the full 18 digits, which means zero-padding the middle part. People type it every possible way, so the app normalizes it and then checks it, because a code that scans into the wrong account is worse than no code at all.
+
+---
+
+## The checksum that catches swapped digits
+
+Remember my client's two swapped digits? This is the bit that would have caught them.
+
+Both IBANs and Serbian domestic accounts use **mod-97 check digits** (ISO 7064). The trick is that the number is far too long for an `Int`, but you don't need the whole number. You only need the remainder, and you can carry it digit by digit, like doing long division in your head and only remembering what's left over.
+
+Here's the Serbian account version:
+
+```swift
+enum SerbianAccount {
+    /// Accepts "160-12345678-90" or 18 plain digits.
+    /// Returns the normalized 18-digit string, or nil if the check digits fail.
+    static func normalize(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let onlyDigits: (String) -> String = { $0.filter { $0.isASCII && $0.isWholeNumber } }
+
+        let digits: String
+        if trimmed.contains("-") {
+            let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+                .map { onlyDigits(String($0)) }
+            guard parts.count == 3,
+                  parts[0].count == 3,
+                  (1...13).contains(parts[1].count),
+                  parts[2].count == 2 else { return nil }
+            let paddedBody = String(repeating: "0", count: 13 - parts[1].count) + parts[1]
+            digits = parts[0] + paddedBody + parts[2]
+        } else {
+            digits = onlyDigits(trimmed)
+            guard digits.count == 18 else { return nil }
+        }
+
+        // Remainder of the first 16 digits, shifted by two places.
+        var remainder = 0
+        for ch in digits.prefix(16) {
+            remainder = (remainder * 10 + ch.wholeNumberValue!) % 97
+        }
+        remainder = (remainder * 100) % 97
+
+        let expected = 98 - remainder
+        guard Int(digits.suffix(2)) == expected else { return nil }
+        return digits
+    }
+}
+```
+
+The `isASCII` check isn't paranoia. `Character.isWholeNumber` happily accepts Arabic-Indic and other non-ASCII digits, which is a fun way to build a "valid" account number your bank has never heard of.
+
+IBAN works the same way with one extra step: move the first four characters to the end, turn letters into numbers (A = 10, B = 11...), and the remainder of the whole thing must be exactly 1. Same streaming loop, slightly different preprocessing.
+
+Is mod-97 bulletproof? No. But it catches every single-digit typo and almost every swap of two adjacent digits, which is precisely the mistake a human thumb makes.
+
+---
+
+## Picking the right code without asking
+
+The last piece was deciding which code to print, because asking a freelancer "would you like EPC069-12 or HUB3 today?" is a great way to get a one-star review.
+
+So Invoize looks at three things: the client's country, the invoice currency, and your IBAN. Serbia plus RSD gets IPS. Croatia plus EUR plus a Croatian IBAN gets HUB3. A SEPA country plus EUR gets GiroCode.
+
+And then there's the honest branch. **A UK or Swiss client paying in euros gets no code at all**, because their banking apps generally don't scan GiroCode, and printing a code that doesn't work is worse than printing nothing. Same for any currency and country combination without a bank QR standard. In those cases the app tells you why and suggests a regular payment link instead.
+
+That "no" branch was the part I was proudest of, which says a lot about the month I had.
+
+---
+
+## What shipping it taught me
+
+The biggest lesson wasn't about QR codes. **The boring parts of a format are where it breaks.** Nobody gets the barcode symbology wrong; there's a library for that. People get the comma wrong. They get the pipe wrong. They count characters in UTF-16 when the limit is in characters, and a name like "Đorđević" quietly gets cut in the wrong place. (I keep a [whole course lesson on locale and text handling](/learn/accessibility-and-localization) for exactly this reason.)
+
+The second lesson: test with real banking apps, not just a QR reader. A generic scanner will happily decode a payload that every banking app rejects. The payload being *readable* and the payload being *payable* are two different tests.
+
+And the third: once the logic worked, I pulled it out into a [free browser tool](/tools/payment-qr/) that runs entirely on your machine, so you can generate IPS, GiroCode and HUB3 codes without installing anything. If you're building your own invoicing flow, poke at the payloads there and compare them with yours.
+
+If you want the story of why Invoize exists in the first place, [that's over here](/blog/why-we-built-invoize). And if you're wondering whether the payment code builder survived the [Swift 6.2 strict concurrency migration](/blog/swift-6-2-strict-concurrency-migration-invoize-before-after): it did, mostly because pure functions that turn values into strings don't have a lot of data races to offer.
+
+My client, by the way, now scans. He hasn't retyped a digit in months.
+
+Invoize is on the [app page](/apps/invoize) and the [App Store](https://apps.apple.com/app/invoize/id6758670584) for iPhone, iPad and Mac.
