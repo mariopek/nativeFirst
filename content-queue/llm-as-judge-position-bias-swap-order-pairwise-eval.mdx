@@ -1,0 +1,193 @@
+---
+title: "I Asked a Model Which Prompt Was Better. It Mostly Picked Whichever One I Showed It First."
+description: "LLM-as-judge pairwise evals have a position bias: swap the order of A and B and a surprising number of verdicts flip. Here's how to measure it on your own eval set, why length and self-preference bias pile on top, and a small Swift harness that judges both orders and only counts the verdicts that survive the swap."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Evals", "Testing", "Swift"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1587740896339-96a76170508d?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A small gold balance scale standing on a colorful wooden surface"
+---
+
+{/*
+SEO keywords: LLM as judge position bias, pairwise evaluation order bias, swap order LLM judge,
+LLM judge verbosity bias, self-preference bias LLM evaluator, prompt A B testing with LLM,
+eval harness Swift, judge consistency rate, LLM evaluation pitfalls, comparing prompts with a model
+Internal linking plan: llm-feature-golden-set-evals-model-alias-swap (golden sets, assertions first),
+llm-silently-overrides-spec-intentbench-check-output-against-requirements (checking output against a spec),
+swift-random-not-seedable-flaky-tests-randomnumbergenerator (nondeterminism in tests),
+llm-json-output-truncated-max-tokens-validate-repair (validate the judge's own output),
+course /learn/unit-testing-with-ai
+No app mention. Evergreen: no model names, no prices, vendor-agnostic.
+*/}
+
+There's an old trick wine tasters hate. Pour the same wine into two glasses, tell people one costs ten times more, and watch them describe it as "rounder." Nothing in the glass changed. Only the label did.
+
+I ran the software version of that by accident. I had two system prompts for a note-summarizing feature, prompt A and prompt B, and I wanted to know which one produced better summaries. So I did the thing everyone does now: I generated both summaries for forty real notes, handed each pair to a model, and asked, "Which summary is better? Answer A or B."
+
+B won comfortably. I was about to ship B. Then, mostly out of paranoia, I ran the whole thing again with the two summaries **swapped**. Prompt B's output now sat in the first slot.
+
+And the first slot started winning. Not on every pair, but on enough of them that my comfortable margin turned into something I couldn't honestly call a result.
+
+---
+
+## The Judge Has a Favorite Seat
+
+This isn't a quirk of one model or one bad prompt. It's called **position bias**, and it was documented in the early research on using LLMs as judges (the "Judging LLM-as-a-Judge" paper that introduced MT-Bench spent a whole section on it). When a model compares two answers that are close in quality, the order you present them in nudges the verdict. Some models lean toward the first answer, some toward the second, and the lean can change with the prompt wording.
+
+The important part is *close in quality*. When one answer is obviously wrong, the judge picks the right one no matter where you put it. Position bias lives in exactly the zone you care about when you're comparing two decent prompts: the pairs where the difference is subtle.
+
+That's the nasty bit. **The bias is strongest where your question is hardest.** On easy pairs you didn't need a judge, and on hard pairs the judge is partly flipping a coin that happens to be weighted.
+
+---
+
+## Two More Biases That Ride Along
+
+Position isn't alone. Once I started looking, two others showed up in my results.
+
+**Length bias.** Judges tend to prefer the longer answer, especially when it looks thorough. My prompt B happened to produce slightly longer summaries. For a feature whose whole point was "three short bullets," the judge was rewarding exactly the thing I didn't want.
+
+**Self-preference.** A model judging outputs tends to like text that sounds like itself. If the same model family wrote one of the answers and grades both, you've built a talent show where one contestant is the judge's cousin. I can't tell you how big that effect is for your setup without testing it, and neither can a blog post. But it's cheap to reduce: use a different model as the judge than the one that generated the answers, when you can.
+
+None of this means LLM-as-judge is useless. It means a single verdict, asked once, in one order, is a noisy measurement you were treating like a ruler.
+
+---
+
+## Measure It Before You Trust It
+
+The fix starts with a number. Before you use a judge to make any decision, find out how consistent it is on your data.
+
+The test is simple. For every pair, ask twice: once as (A, B), once as (B, A). Then map both answers back to the real prompts. If the judge says "prompt A's output" both times, that verdict is **consistent**. If it says "whichever came first" both times, it just told you it has no opinion, only a seat preference.
+
+Your **consistency rate** is the share of pairs where both orders agree. If it's high, the judge is seeing a real difference. If it's low, your eval is mostly measuring the order you happened to list things in. I'd want to know that number before I let it pick a winner, the same way I'd want to know a flaky test is flaky before I trust a green run.
+
+---
+
+## A Small Harness That Judges Both Ways
+
+Here's the shape I ended up with. It's vendor-agnostic: `Judge` is a protocol, and you plug in whatever model client you already have.
+
+```swift
+import Foundation
+
+enum Slot: String { case first = "1", second = "2" }
+
+enum Candidate: Hashable { case a, b }
+
+enum Verdict: Equatable {
+    case winner(Candidate)
+    case tie          // both orders agreed it was a tie
+    case inconsistent // the two orders disagreed
+}
+
+protocol Judge: Sendable {
+    /// Returns which slot holds the better answer, or nil for a tie.
+    func compare(task: String, first: String, second: String) async throws -> Slot?
+}
+
+struct PairwiseEval {
+    let judge: any Judge
+
+    func verdict(task: String, a: String, b: String) async throws -> Verdict {
+        // Run both orders concurrently.
+        async let forward = judge.compare(task: task, first: a, second: b)
+        async let reversed = judge.compare(task: task, first: b, second: a)
+
+        let pickForward: Candidate? = switch try await forward {
+            case .first: .a
+            case .second: .b
+            case nil: nil
+        }
+        let pickReversed: Candidate? = switch try await reversed {
+            case .first: .b   // b was in the first slot this time
+            case .second: .a
+            case nil: nil
+        }
+
+        switch (pickForward, pickReversed) {
+        case let (x?, y?) where x == y: return .winner(x)
+        case (nil, nil):                return .tie
+        default:                        return .inconsistent
+        }
+    }
+}
+```
+
+The key line is the reversed mapping. In the second call, `b` sits in the first slot, so "first" means `b`. Get that backwards and you'll compute a beautiful, perfectly wrong consistency rate. Ask me how I know.
+
+Then roll the results up:
+
+```swift
+struct EvalReport {
+    var aWins = 0, bWins = 0, ties = 0, inconsistent = 0
+
+    var total: Int { aWins + bWins + ties + inconsistent }
+
+    var consistencyRate: Double {
+        total == 0 ? 0 : Double(total - inconsistent) / Double(total)
+    }
+
+    mutating func record(_ v: Verdict) {
+        switch v {
+        case .winner(.a):   aWins += 1
+        case .winner(.b):   bWins += 1
+        case .tie:          ties += 1
+        case .inconsistent: inconsistent += 1
+        }
+    }
+}
+
+func runEval(
+    cases: [(task: String, a: String, b: String)],
+    judge: any Judge
+) async throws -> EvalReport {
+    let eval = PairwiseEval(judge: judge)
+    var report = EvalReport()
+    for c in cases {
+        report.record(try await eval.verdict(task: c.task, a: c.a, b: c.b))
+    }
+    return report
+}
+```
+
+Inconsistent pairs don't count for either side. They're not a tie and they're not a loss. They're the judge saying "I don't actually know," and the honest thing is to report them separately instead of letting them quietly pad one column.
+
+---
+
+## Make the Judge's Job Smaller
+
+Running both orders catches the bias. These changes shrink it.
+
+**Give it a rubric, not a vibe.** "Which is better?" invites the judge to invent its own criteria, and "longer and more thorough" is a tempting one. Spell out what matters: "Exactly three bullets. Each under 15 words. Every bullet must state a fact present in the note. No fact may be invented." A judge checking a list does better than a judge forming an impression.
+
+**Check the mechanical stuff in code first.** Bullet count, length limits, valid JSON, required fields: none of that needs a model. I wrote about this in the [golden-set evals post](/blog/llm-feature-golden-set-evals-model-alias-swap): plain assertions first, and the judge only gets the questions code can't answer. If prompt B fails the "three bullets" assertion, it doesn't get to win on charm.
+
+**Let the judge say "tie."** If you force a binary A-or-B answer, you force a guess on every close pair, and guesses are where position bias lives. A tie option gives the judge an honest exit.
+
+**Ask for the verdict in a fixed format, and validate it.** The judge is an LLM too. It will occasionally answer "Both have merits, but..." with no letter in sight. Parse strictly and treat a malformed answer as an error you retry or log, not as a silent vote for whichever letter appeared first in the text. The same discipline from [validating LLM JSON output](/blog/llm-json-output-truncated-max-tokens-validate-repair) applies to your grader.
+
+**Use a different model to judge than to generate.** It won't remove self-preference entirely, but it stops one contestant from also holding the scorecard.
+
+---
+
+## What the Rerun Actually Told Me
+
+When I reran my forty pairs with both orders, a rubric, and a tie option, the picture changed. A decent chunk of pairs landed in "inconsistent," and the rest split far more evenly than the first run had suggested. Prompt B's big win mostly evaporated.
+
+The genuinely useful part was reading the inconsistent pairs by hand. They were almost all notes where both summaries were fine and differed in phrasing. That's not a prompt problem. That's the judge correctly telling me the two prompts are about equal on those notes, in the only way it could: by not being able to decide.
+
+So I didn't ship B. I kept A, which was shorter and cheaper to run, and saved myself a prompt change that would have been justified by a seating arrangement.
+
+This is the same lesson every eval teaches eventually, and the one I keep relearning in [posts about LLMs quietly doing their own thing](/blog/llm-silently-overrides-spec-intentbench-check-output-against-requirements). The model's answer isn't the measurement. The measurement is what survives when you change something that shouldn't matter. Flaky tests taught us that years ago; [unseeded randomness in Swift tests](/blog/swift-random-not-seedable-flaky-tests-randomnumbergenerator) is the same disease with a different host.
+
+If you want a structured way to build eval habits like this into your workflow, the [unit testing with AI lesson](/learn/unit-testing-with-ai) covers the testing side.
+
+---
+
+## The Short Version
+
+- Ask the judge **twice, in both orders**, and only count verdicts that agree.
+- Report your **consistency rate**. If it's low, your eval is measuring the order, not the prompts.
+- Check the mechanical stuff in code; give the judge a rubric and a tie option.
+- Judge with a **different model** than the one that wrote the answers.
+
+Swapping the order costs you twice the judge calls. Shipping a prompt change because the winner happened to go first costs a lot more, and you'd never find out it happened.
