@@ -1,0 +1,185 @@
+---
+title: "You Trimmed the Bio to 160 Characters. The Server Said It Was 412 Bytes."
+description: "String.prefix(_:) counts Characters, but plenty of backends, filesystems and payload limits count UTF-8 bytes. Here's why cutting the utf8 view leaves a trailing � that can push you over the limit anyway, why cutting on scalars splits emoji families and flags, and a small Swift extension that truncates to a byte budget on a Character boundary."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Swift", "iOS Development", "Strings", "Unicode", "UTF-8"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1503792501406-2c40da09e1e2?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A pair of scissors cutting through a sheet of paper"
+---
+
+{/*
+SEO keywords: swift truncate string to bytes, swift string utf8 count limit, string prefix emoji byte length,
+swift truncate string emoji safe, utf8 byte limit server validation, String.prefix characters vs bytes,
+swift string utf8 prefix replacement character, grapheme cluster truncation swift, TextField byte limit SwiftUI,
+precomposedStringWithCanonicalMapping byte count
+Internal linking plan: nsrange-string-count-utf16-emoji-offset-swift (the utf16 cousin of this bug),
+string-decoding-utf8-replacement-vs-string-data-encoding-nil-swift (where the � comes from),
+swift-string-count-grapheme-cluster-performance (why count walks the string),
+character-isnumber-unicode-digits-int-parse-nil-swift (another Unicode-in-input surprise),
+course /learn/debugging-with-ai
+No app mention. Evergreen.
+*/}
+
+The bug report had one line and a screenshot. "Can't save my bio. It says too long. It's not too long." The screenshot showed a bio of maybe ninety visible characters, a whole row of family emoji, a string of flags, and our red error banner underneath it.
+
+I had a character counter under that field. It said 94 of 160. I had `prefix(160)` guarding the save. The server rejected it anyway, with a 400 that said `bio exceeds 160`. **Both sides were right.** They just weren't counting the same thing.
+
+---
+
+## Four Ways to Measure One String
+
+Swift is unusually honest about this, which is why it catches people. A `String` doesn't have *a* length. It has views, and each one counts something different.
+
+```swift
+let bio = "Dad of 👨‍👩‍👧‍👦 🇭🇷"
+
+bio.count                 // 10  Characters (what a human sees)
+bio.unicodeScalars.count  // 17  Unicode scalars
+bio.utf16.count           // 23  UTF-16 code units (what NSString and NSRange count)
+bio.utf8.count            // 41  UTF-8 bytes (what goes over the wire)
+```
+
+That family emoji is one `Character`. Underneath, it's four person emoji glued together with three zero-width joiners: seven scalars, and **25 bytes** of UTF-8. Each flag is two "regional indicator" scalars at four bytes apiece.
+
+So my counter, which used `count`, saw ten. The backend was a Go service, and in Go `len(s)` on a string returns the number of bytes. Nobody on the backend team was being difficult. The column was sized in bytes, the validation counted bytes, and I'd shipped a client that counted something else entirely.
+
+I'd been bitten by the UTF-16 version of this before, when [my @mention highlights drifted after every emoji](/blog/nsrange-string-count-utf16-emoji-offset-swift). Same family of bug, different view. You'd think I'd have learned.
+
+---
+
+## Where Byte Limits Actually Live
+
+Before the fix, it's worth knowing where you'll meet a byte budget, because it's rarely labeled as one.
+
+- **Backend validation in a language where length means bytes.** Go's `len`, C's `strlen`, a lot of hand-rolled checks in other languages.
+- **Database columns and indexes** that are sized in bytes, or that have byte limits on indexed prefixes.
+- **Filenames.** Many filesystems cap a single filename at 255 bytes, not 255 characters. A user-named export in Japanese hits that far sooner than you'd expect.
+- **Push payloads, BLE characteristics, fixed-size protocol fields.** Anything with a hard size measured in bytes, including the JSON quoting around your text.
+
+If the docs say "160 characters," ask which characters. It saves you a bug report.
+
+---
+
+## Attempt One: Just Cut the Bytes
+
+My first fix took about forty seconds to write, and it was wrong.
+
+```swift
+// Don't ship this.
+let clipped = String(decoding: bio.utf8.prefix(160), as: UTF8.self)
+```
+
+It looks reasonable. Take the first 160 bytes, turn them back into a string. The trouble is that 160 bytes can land in the middle of a multi-byte scalar. An emoji is four bytes; cut after two and you're holding half a character.
+
+`String(decoding:as:)` doesn't fail on that. As I wrote about in [the post on why it never returns nil](/blog/string-decoding-utf8-replacement-vs-string-data-encoding-nil-swift), it repairs broken input by swapping the bad bytes for U+FFFD, the replacement character: `�`. So the user's bio now ends in a little diamond with a question mark in it.
+
+And here's the part that made me laugh out loud, in the bad way. **`�` is three bytes in UTF-8.** If you cut one byte into a four-byte emoji, you throw away one byte and gain three. My "truncate to 160 bytes" function could return 162 bytes. A length limiter that makes things longer. Beautiful.
+
+---
+
+## Attempt Two: Cut on Scalar Boundaries
+
+Fine, I thought. Don't split scalars. Walk the `unicodeScalars` view, add up each scalar's UTF-8 size, stop before the limit.
+
+That never produces `�`, and it never goes over. It does produce something arguably worse. Remember that the family emoji is seven scalars. Cut after the third and the user's family of four becomes 👨‍👩, a man, a woman and a dangling joiner. Cut a flag after its first scalar and 🇭🇷 turns into a lone regional indicator, which most fonts render as a boxed letter "H".
+
+A skin-toned thumbs up loses its skin tone. An accented `é` written as `e` plus a combining acute loses its accent. None of it crashes and none of it fails validation, and every one of them looks broken to the person who typed it.
+
+The rule I should have started with: **the user's unit is the `Character`.** Whatever budget you're enforcing, the cut has to land between Characters.
+
+---
+
+## The Version I Shipped
+
+Walk Characters, add up each one's UTF-8 size, stop before the next one would bust the budget.
+
+```swift
+extension String {
+    /// The longest prefix that fits in `limit` UTF-8 bytes
+    /// without splitting a Character.
+    func truncated(toUTF8Bytes limit: Int) -> String {
+        guard utf8.count > limit else { return self }
+
+        var used = 0
+        var end = startIndex
+
+        for character in self {
+            let size = character.utf8.count
+            if used + size > limit { break }
+            used += size
+            end = index(end, offsetBy: 1)
+        }
+
+        return String(self[..<end])
+    }
+}
+```
+
+The early `guard` matters more than it looks. For native Swift strings, `utf8.count` is cheap, so most strings, which are under the limit, never pay for the Character walk at all. The walk itself is linear, and as I found out when [I learned `String.count` walks the whole string](/blog/swift-string-count-grapheme-cluster-performance), grapheme breaking isn't free. For a bio field it's nothing. For a 2 MB document you're slicing in a loop, measure first.
+
+If you want an ellipsis, budget for it. `…` is three bytes, so it's `truncated(toUTF8Bytes: limit - 3) + "…"`, not `truncated(toUTF8Bytes: limit) + "…"`. I got that wrong too, obviously.
+
+---
+
+## The Normalization Trap
+
+There's one more way the two sides can disagree, and it's sneaky enough to be worth a paragraph.
+
+`é` can be stored as a single scalar (U+00E9, two bytes) or as `e` followed by a combining acute accent (U+0065 U+0301, three bytes). Swift considers those two strings **equal**, because `String` comparison uses canonical equivalence. Their byte counts are not equal.
+
+Text pasted from some sources, or typed on some keyboards, arrives decomposed. If your server normalizes to NFC before counting, and plenty do, you're measuring a different string than it is. The fix is to normalize before you measure, and send what you measured:
+
+```swift
+import Foundation
+
+let normalized = bio.precomposedStringWithCanonicalMapping
+let clipped = normalized.truncated(toUTF8Bytes: 160)
+```
+
+Ask your backend which normal form it stores. If the answer is "huh," NFC is the sane default.
+
+---
+
+## Wiring It Into a TextField
+
+The last piece was the counter that started all this. It now counts what the server counts.
+
+```swift
+struct BioEditor: View {
+    @State private var bio = ""
+    private let limit = 160
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            TextField("Bio", text: $bio, axis: .vertical)
+                .onChange(of: bio) { _, newValue in
+                    let clipped = newValue
+                        .precomposedStringWithCanonicalMapping
+                        .truncated(toUTF8Bytes: limit)
+                    if clipped.utf8.count < newValue.utf8.count {
+                        bio = clipped
+                    }
+                }
+
+            Text("\(limit - bio.utf8.count) left")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+```
+
+Two notes. I compare byte counts rather than `clipped != newValue`, because of the canonical equivalence thing above: a string that only changed its normal form compares equal, and you'd skip the update. And a counter that drops by 25 when someone adds one emoji will confuse people, so I relabeled it from "characters left" to just "left" and added a footnote in the help screen. A slightly vague label beats one that's wrong.
+
+If you'd rather not let the field fill to the limit and stop, that's fine too. Validate on save, tell the user which part pushed it over, and keep your truncation function for places like filenames where the user never sees the cut.
+
+---
+
+## What I Check Now
+
+Every time a length limit shows up in a spec, I ask three questions. **Characters, scalars, UTF-16 or bytes? Which normal form? Who's counting, the client or the server?** It's the same kind of input-validation surprise as [`Character.isNumber` saying yes to "½"](/blog/character-isnumber-unicode-digits-int-parse-nil-swift): Swift was telling the truth the whole time, and I wasn't asking it the right question.
+
+And when a bug report says "it's not too long," I believe them now. From where they're sitting, it isn't. If you want a faster way to get from a vague report like that to the one line that's wrong, the [debugging with AI lesson](/learn/debugging-with-ai) is a good place to start.
+
+The user's bio, for the record, saves fine now. All four members of the family made it.
