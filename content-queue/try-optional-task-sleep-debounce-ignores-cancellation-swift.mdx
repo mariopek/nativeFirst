@@ -1,0 +1,245 @@
+---
+title: "You Cancelled the Debounce. It Ran Immediately Instead. try? await Task.sleep Eats the Cancellation."
+description: "Cancelling a Swift Task makes Task.sleep throw right away. With try? in front of it, that error disappears and the code after the sleep runs early instead of not at all. Here's how it breaks debounced search, polling loops and loading spinners, and how to fix and test it."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["Swift", "iOS Development", "Concurrency", "SwiftUI", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1585128719715-46776b56a0d1?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Small alarm clock beside a glowing round lamp on a white nightstand next to a bed"
+---
+
+{/*
+SEO keywords: try? await Task.sleep cancellation, swift debounce async await not working,
+task.sleep cancelled runs immediately, swift debounce search task cancel, CancellationError try?,
+swift polling loop task cancellation 100% cpu, urlerror cancelled swiftui search
+Internal linking plan: swiftui-task-id-vs-onchange-cancellation-race (who cancels the task),
+swiftui-task-cancellation-isnt-automatic (cancellation is cooperative),
+guard-let-try-optional-swallows-errors-guard-do-catch-pitch (try? hiding errors in general),
+combine-2026-debounce-multiple-subscribers-combinelatest-swiftui (the Combine version),
+course /learn/swiftui-in-practice-14-task-cancellation
+No app mention. Evergreen. Code is written, not executed.
+*/}
+
+Imagine an alarm clock with a cancel button. You set it for seven, change your mind, press cancel, and it rings on the spot. Technically it's no longer waiting for seven. Technically it did respond to the button.
+
+You'd throw that clock out of a window. Plenty of apps ship it as a search field.
+
+The debounce looked like every debounce on the internet. Wait 300 milliseconds, then search. If the user types another letter, cancel the wait and start over. **Except cancelling the wait didn't skip the search. It skipped the wait.**
+
+---
+
+## The five lines everybody writes
+
+```swift
+@MainActor
+@Observable
+final class SearchModel {
+    var results: [Item] = []
+    private var searchTask: Task<Void, Never>?
+    private let search: (String) async -> [Item]
+
+    init(search: @escaping (String) async -> [Item]) {
+        self.search = search
+    }
+
+    func queryChanged(_ query: String) {
+        searchTask?.cancel()
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            results = await search(query)
+        }
+    }
+}
+```
+
+It reads perfectly. Cancel the old one, start a new one, sleep, search. The old task is even stored and cancelled, which is the part people usually forget.
+
+Now follow one cancelled task through it. The user types "s" and the task goes to sleep. A hundred milliseconds later they type "w", and `cancel()` is called on that sleeping task. What happens next is documented, and it's very sensible:
+
+1. `Task.sleep` notices the cancellation and stops sleeping early.
+2. It throws `CancellationError`.
+3. `try?` turns that error into `nil`, and nobody looks at the `nil`.
+4. Execution moves on to the next line, which is the search.
+
+So typing "swift" quickly doesn't produce one search. It produces five. Four of them start the moment they're cancelled, and one waits politely for its 300 milliseconds.
+
+---
+
+## Cancelling isn't stopping
+
+The mental model that gets you here is that `cancel()` kills a task. It doesn't. It sets a flag. Code inside the task has to notice the flag and leave, and [Swift won't do the leaving for you](/blog/swiftui-task-cancellation-isnt-automatic).
+
+`Task.sleep` does its part. It notices, and it tells you using the only channel it has, which is throwing. **That error isn't a failure report. It's the instruction to stop.** Putting `try?` in front of it is like taking the phone off the hook because it kept ringing.
+
+And nobody writes `try?` there out of malice. The compiler says "call can throw but is not marked with `try`", the closure is a `Task<Void, Never>`, and you think: it's a sleep, how can a sleep fail? One question mark later, everything compiles.
+
+---
+
+## Why you don't always notice
+
+Here's the sneaky bit. If the search is a plain `URLSession` async call, the bug half hides itself. `URLSession` also checks for cancellation, so a request started inside a cancelled task fails quickly with `URLError.cancelled`. Your server may never see the extra traffic, and you conclude that the debounce works.
+
+The leftovers show up elsewhere:
+
+- **A mystery error alert.** The user types fast and gets a flash of "cancelled", because your generic `catch` shows whatever it caught.
+- **A spinner that vanishes early.** The old task sets `isLoading = false` on its way out, while the new one is still waiting.
+- **Analytics that lie.** You log "search performed" before the request, so you have an event for every keystroke.
+- **Real wasted work.** If the search hits a local database, filters a big array, or calls a model on the device, nothing in there checks the flag. It all runs, for every letter.
+
+If you fire the request through something that starts its own unstructured `Task`, you lose even the accidental protection. That new task doesn't inherit the cancellation, and the request really does go out.
+
+---
+
+## The fix: let the error do its job
+
+Put the sleep and the work in the same `do` block. When the sleep throws, the work is skipped, because that's what throwing means:
+
+```swift
+func queryChanged(_ query: String) {
+    searchTask?.cancel()
+    searchTask = Task {
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+        } catch {
+            return   // cancelled: a newer query took over
+        }
+
+        let found = await search(query)
+        guard !Task.isCancelled else { return }
+        results = found
+    }
+}
+```
+
+There are two checks because there are two places to get cancelled. The `catch` covers the wait. The `guard` covers the search itself: if a newer query arrives while this one is in flight, its results are stale and shouldn't overwrite anything.
+
+If you'd rather have it on fewer lines, make the task throwing and drop the `catch`:
+
+```swift
+private var searchTask: Task<Void, any Error>?
+
+searchTask = Task {
+    try await Task.sleep(for: .milliseconds(300))
+    let found = await search(query)
+    try Task.checkCancellation()
+    results = found
+}
+```
+
+I like how this one reads, with a caveat. Errors thrown inside a stored task go nowhere unless somebody awaits its value. For cancellation that's exactly right. If `search` could throw a real error, handle it inside, or you've swapped one silent swallow for another.
+
+In SwiftUI, `.task(id:)` does the cancel-and-restart part for you, and [that's usually the better tool for this](/blog/swiftui-task-id-vs-onchange-cancellation-race). It does not rescue you from `try?`. Same bug, nicer modifier:
+
+```swift
+.task(id: query) {
+    do {
+        try await Task.sleep(for: .milliseconds(300))
+    } catch {
+        return
+    }
+    await model.runSearch(query)
+}
+```
+
+---
+
+## The polling loop is worse
+
+A debounce with this bug does a bit of extra work. A polling loop with this bug turns into a space heater:
+
+```swift
+// Don't.
+Task {
+    while true {
+        await refreshStatus()
+        try? await Task.sleep(for: .seconds(30))
+    }
+}
+```
+
+While the task is alive, it polls every 30 seconds. Cancel it, and **every sleep from then on returns immediately**, because a cancelled task stays cancelled. The loop never exits. It just loses its brakes and calls `refreshStatus()` as fast as it can, for a screen the user already closed.
+
+The common patch is `while !Task.isCancelled`, and it does stop the runaway. But look at the order of things. If the sleep comes first in the loop body, a cancelled sleep still falls through to one last refresh before the condition is checked again.
+
+Letting the error out handles both:
+
+```swift
+func pollStatus() async throws {
+    while true {
+        try await Task.sleep(for: .seconds(30))
+        await refreshStatus()
+    }
+}
+```
+
+`while true` looks alarming, but the exit is right there: the sleep throws and the function ends.
+
+---
+
+## A test that fails for the right reason
+
+You don't need to simulate typing, and you don't need to wait 300 milliseconds. Start a task, cancel it, and check that the work never ran. Pulling the debounce into a small function makes that easy:
+
+```swift
+func debounced(
+    for delay: Duration,
+    _ work: @MainActor () async -> Void
+) async {
+    do {
+        try await Task.sleep(for: delay)
+    } catch {
+        return
+    }
+    await work()
+}
+```
+
+```swift
+import Testing
+
+@MainActor
+final class Counter {
+    var runs = 0
+}
+
+@MainActor
+@Test func cancelledDebounceNeverRunsTheWork() async {
+    let counter = Counter()
+
+    let task = Task { @MainActor in
+        await debounced(for: .seconds(60)) { counter.runs += 1 }
+    }
+    task.cancel()
+    await task.value
+
+    #expect(counter.runs == 0)
+}
+```
+
+The 60 seconds is deliberate. A cancelled sleep returns at once, so the test should finish almost instantly. If someone "simplifies" the function back to `try?`, `counter.runs` becomes 1 and the test says so. If someone breaks cancellation altogether, the test hangs for a minute, which is also a pretty clear message.
+
+---
+
+## When try? is fine
+
+I'm not starting a campaign against the question mark. `try? await Task.sleep` is okay when nothing meaningful comes after it, or when the next line really should run either way. A fake delay in a SwiftUI preview or a mock server is fine.
+
+The question to ask is short: **if this task gets cancelled here, do I want the next line to run?** For a debounce, a retry delay, a polling loop, or a "hide this toast after three seconds", the answer is nearly always no.
+
+The toast is a fun one, by the way. Show a second toast while the first is up, cancel the first timer, and the first timer immediately hides the second toast.
+
+So go search your project for `try? await Task.sleep`. It takes a minute. Read the line after each hit and ask the question. AI assistants write this pattern constantly, since the internet is full of it, so newer code isn't safer.
+
+---
+
+## The short version
+
+- Cancelling a task makes `Task.sleep` throw **immediately**.
+- `try?` discards that error, so the code after the sleep runs early instead of being skipped.
+- Use `do`/`catch` with a `return`, or let the error propagate.
+- Check for cancellation again **after** the slow work, before you write any state.
+- In a `while true` loop, `try?` on the sleep means cancelling removes the delay and keeps the loop.
+
+`try?` has a habit of hiding the one error you needed, and [it's a wider problem than sleeping](/blog/guard-let-try-optional-swallows-errors-guard-do-catch-pitch). If your debounce still lives in Combine, [it has its own set of surprises](/blog/combine-2026-debounce-multiple-subscribers-combinelatest-swiftui), though this isn't one of them. And if you want to build up cancellation properly from the start, there's [a full lesson on it](/learn/swiftui-in-practice-14-task-cancellation).
+
+Pressing cancel on an alarm should mean silence. Check yours.
