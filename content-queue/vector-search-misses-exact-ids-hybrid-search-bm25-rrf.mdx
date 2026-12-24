@@ -1,0 +1,183 @@
+---
+title: "You Searched for Error E-1042. Vector Search Returned E-1024 and Felt Great About It."
+description: "Embeddings are good at meaning and bad at identifiers, so RAG over docs, tickets, or code tends to whiff on error codes, SKUs, and function names. The fix is hybrid search: run plain keyword search next to the vectors and merge the two lists with reciprocal rank fusion. Working SQLite FTS5 queries, about 20 lines of Swift, and the edge case where fusion still buries the right answer."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "RAG", "Search", "SQLite", "Swift"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1463717738788-85fcacb6ac3d?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Library card catalog, a wall of small labeled drawers for looking things up by exact name"
+---
+
+{/*
+SEO keywords: hybrid search RAG, vector search exact match, embeddings miss error codes,
+BM25 vs embeddings, reciprocal rank fusion Swift, SQLite FTS5 bm25 hyphen no such column,
+RAG retrieval wrong document, FTS5 escape user query, semantic search identifiers SKU
+Internal linking plan: llm-feature-golden-set-evals-model-alias-swap (build a small test set),
+context-rot-ai-coding-agents-swift-codebase-2026 (why "just retrieve more" isn't free),
+string-contains-search-case-diacritic-localizedstandardcontains-swift (plain search done right),
+llm-as-judge-position-bias-swap-order-pairwise-eval (don't use a judge where a lookup will do),
+course /learn/debugging-with-ai
+No app mention. Evergreen: no model names, no prices.
+*/}
+
+Picture a librarian who has read every book in the building and refuses to look at the spines. Ask for "something sad about a whale" and you'll have *Moby-Dick* in your hands in four seconds. Ask for call number 813.3 and you get a warm smile and a book that *feels* like 813.3.
+
+That's vector search. It's brilliant at the first question and weirdly bad at the second, and a lot of RAG features ship with only that librarian on staff. So a user types "what does E-1042 mean", the retriever hands the model a lovely page about E-1024, and the model explains the wrong error with total confidence. **The model didn't hallucinate. It read what you gave it.**
+
+---
+
+## Why Embeddings Shrug at Identifiers
+
+An embedding model turns a chunk of text into a list of numbers, arranged so that texts with similar meanings land near each other. "Can't sign in" ends up close to "login failed" even though they share no words. That's the magic, and it's real.
+
+Now ask what E-1042 *means*. Nothing, really. It's a label somebody picked in a spreadsheet. To the embedding model, "Error E-1042: session expired" and "Error E-1024: quota exceeded" are both short technical passages about an error with a code. They're supposed to land close together. The one digit pair you care about is a rounding error in a vector that's busy representing "this is about errors."
+
+The same thing happens with order numbers, SKUs, version strings, function names, people's surnames, and that internal project codename nobody will explain to you.
+
+This isn't a fringe complaint. Anthropic's [write-up on contextual retrieval](https://www.anthropic.com/engineering/contextual-retrieval) uses nearly this exact example, a support search for a specific error code, to explain why keyword search belongs in the pipeline. And the [BEIR benchmark paper](https://arxiv.org/abs/2104.08663) tested ten retrieval systems across 18 datasets and called BM25, a keyword ranking formula from the nineties, "a robust baseline."
+
+The old librarian who only reads spines turns out to be worth keeping.
+
+---
+
+## You Already Have Keyword Search. It's in SQLite.
+
+You don't need a search cluster for this. SQLite's FTS5 extension does full-text search with BM25 ranking built in, and it's probably within arm's reach of your data already.
+
+```sql
+CREATE VIRTUAL TABLE chunks_fts USING fts5(body);
+
+INSERT INTO chunks_fts(rowid, body) VALUES
+  (1, 'Error E-1042 means the session expired'),
+  (2, 'Error E-1024 means the quota was exceeded');
+```
+
+Then you search for the error code, and you hit the first trap immediately:
+
+```sql
+SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'E-1042';
+-- Error: no such column: 1042
+```
+
+I ran that one against the `sqlite3` on my Mac, because I wanted to see the message for myself. `MATCH` doesn't take a string, it takes a **query language**, and in that language a bare hyphen is column filter syntax. Your users don't know that. They'll paste the code exactly as the error dialog showed it, and your search will throw.
+
+Put the term in double quotes and it becomes a phrase:
+
+```sql
+SELECT rowid FROM chunks_fts
+WHERE chunks_fts MATCH '"E-1042"'
+ORDER BY bm25(chunks_fts)
+LIMIT 50;
+-- 1
+```
+
+The default tokenizer splits `E-1042` into `e` and `1042`, and the phrase asks for those two in a row. Right row, no E-1024 in sight.
+
+Second trap, same query: **FTS5's BM25 scores are upside down.** Better matches get *lower* numbers, so the plain ascending sort is correct. Add a helpful `DESC` and you'll proudly serve the worst match first.
+
+Here's a small function that makes user input safe to hand over:
+
+```swift
+import Foundation
+
+func ftsQuery(from input: String) -> String? {
+    let terms = input
+        .split(whereSeparator: \.isWhitespace)
+        .map { $0.replacingOccurrences(of: "\"", with: "\"\"") }
+        .filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
+        .map { "\"\($0)\"" }
+
+    return terms.isEmpty ? nil : terms.joined(separator: " OR ")
+}
+```
+
+The `OR` matters. FTS5 treats a plain list of terms as AND, so "what does E-1042 mean" would only match chunks containing all four words. With `OR`, BM25 does the sorting: rare terms like `1042` count for a lot, and "what" counts for almost nothing. You still bind the result as a parameter, of course. Quoting for FTS5 and protecting yourself from SQL injection are two separate jobs.
+
+---
+
+## Merging Two Lists That Don't Speak the Same Language
+
+Now you've got two ranked lists. One has cosine similarities, something like 0.83. The other has BM25 scores, something like -7.4. The tempting move is to normalize both, pick a weight, and add them up.
+
+Don't start there. BM25 scores have no fixed range. They shift with the query and with the size of your collection, so a weight you tuned on Tuesday's questions is a guess by Friday.
+
+**Reciprocal rank fusion** sidesteps the whole mess by throwing the scores away. It only looks at position. Each list gives a document `1 / (k + rank)` points, you add up the points, and you sort. The usual `k` is 60, which comes from the 2009 paper that introduced the method and which nearly everybody has copied since.
+
+```swift
+func reciprocalRankFusion<ID: Hashable>(
+    _ rankings: [[ID]],
+    k: Double = 60
+) -> [(id: ID, score: Double)] {
+    var scores: [ID: Double] = [:]
+
+    for ranking in rankings {
+        for (index, id) in ranking.enumerated() {
+            scores[id, default: 0] += 1 / (k + Double(index + 1))
+        }
+    }
+
+    return scores
+        .map { (id: $0.key, score: $0.value) }
+        .sorted { $0.score > $1.score }
+}
+```
+
+That's the entire algorithm. Feed it the top 50 IDs from each side, keep the first handful, and pass those to the model:
+
+```swift
+async let semantic = vectorIndex.search(question, limit: 50)
+async let keyword = keywordIndex.search(question, limit: 50)
+
+let fused = reciprocalRankFusion([try await semantic, try await keyword])
+let context = fused.prefix(8).map(\.id)
+```
+
+`vectorIndex` and `keywordIndex` are whatever you have. Both just need to return IDs, best first. One warning: Swift dictionaries don't have a stable order, so tied scores can come out differently between launches. If that bothers your tests, sort by ID as a tiebreaker.
+
+---
+
+## The Part Where Fusion Lets You Down
+
+I like RRF a lot, so let me show you where it fails, because the tutorials tend to skip this bit.
+
+Say the right chunk is number one in the keyword list and doesn't appear in the vector list at all. That's exactly the E-1042 situation. Its score:
+
+- **Right chunk:** 1/61 = **0.0164**
+
+Now take some vaguely relevant chunk about errors in general, sitting at a mediocre rank 40 in *both* lists:
+
+- **Meh chunk:** 1/100 + 1/100 = **0.0200**
+
+The meh chunk wins. RRF rewards agreement, and a perfect exact match that only one side noticed has nobody to agree with it. With enough lukewarm chunks showing up in both lists, your exact hit slides right out of the top eight.
+
+So **don't make identifiers compete.** If the query contains something that looks like one, look it up first and pin the result to the top:
+
+```swift
+func identifiers(in query: String) -> [String] {
+    query.matches(of: /\b[A-Z]{1,5}-?\d{3,}\b/).map { String($0.output) }
+}
+```
+
+Tune the pattern to your own codes. If it finds something, run a keyword search for just that term, put those chunks first, and let fusion fill the remaining slots. It's an `if` statement. It's not going to get you a conference talk, but it'll get your user the right error page.
+
+---
+
+## Before You Bolt On a Reranker
+
+The usual next suggestion is to retrieve more chunks, or add a reranking model on top. Both can help. In Anthropic's own tests, adding contextual BM25 to contextual embeddings took the top-20 retrieval failure rate from 3.7% to 2.9%, and reranking lowered it further. Those are their numbers on their data, though, and yours will differ.
+
+Retrieving more also isn't free. Every extra chunk is something the model has to read past, and [a stuffed context window makes answers worse](/blog/context-rot-ai-coding-agents-swift-codebase-2026), not just pricier.
+
+So measure first, and measure **retrieval on its own**. Write down thirty real questions with the ID of the chunk that answers each one. Make sure at least ten contain an identifier. Then count how often the right chunk lands in your top eight. No model call, no [judge with a favorite seat](/blog/llm-as-judge-position-bias-swap-order-pairwise-eval), just a lookup and a percentage. It's the cheapest corner of [the golden set you should have anyway](/blog/llm-feature-golden-set-evals-model-alias-swap).
+
+Split the score by question type while you're at it. An average can look perfectly healthy while the identifier questions fail nearly every time.
+
+And be open to the boring result. If your users mostly paste codes and names, you may not need vectors at all, and [plain text search done properly](/blog/string-contains-search-case-diacritic-localizedstandardcontains-swift) will be faster, cheaper, and easier to explain.
+
+---
+
+## Monday Morning
+
+Take the feature you've already shipped and search it for one exact thing: an error code, an invoice number, a function name. Print the retrieved chunks, not the model's answer. The answer will sound fine either way, which is the whole problem. If you want a routine for that kind of digging, the [debugging with AI lesson](/learn/debugging-with-ai) walks through it.
+
+If the right chunk isn't there, you don't have a prompt problem, and you don't need a bigger model. You need the other librarian. The one who reads the spines.
