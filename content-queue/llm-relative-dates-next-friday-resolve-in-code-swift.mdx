@@ -1,0 +1,304 @@
+---
+title: "The User Typed 'Next Friday.' The Model Has No Idea What Day It Is."
+description: "An LLM behind an API doesn't know today's date, the user's time zone, or which Friday they mean. Here's how to extract relative dates safely: let the model classify the phrase, resolve it with Calendar in Swift, and ask when it's ambiguous."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Structured Output", "Swift", "Prompt Engineering"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1541696395-2abb1755c89a?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Paper tear-off wall calendar from 2018 showing two dates, 28 and 29, on one page against a white wall"
+---
+
+{/*
+SEO keywords: llm doesn't know current date, llm relative date extraction, next friday llm wrong date,
+pass current date in system prompt, llm date parsing structured output, natural language date parsing swift,
+prompt caching current timestamp, llm time zone bug
+Internal linking plan: llm-json-output-truncated-max-tokens-validate-repair (validate the output),
+changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input (where the date goes in the prompt),
+llm-feature-golden-set-evals-model-alias-swap (testing the extraction),
+date-only-birthday-stored-as-date-time-zone-shift-swift (dates without times),
+course /learn/anatomy-of-a-good-prompt
+No app mention. Evergreen. Code is written, not executed. No benchmark claims.
+*/}
+
+There's a type of movie scene I love. Someone wakes up from a coma, or falls out of a time machine, grabs the first stranger they see and yells: "What year is it?"
+
+Your language model is that person. The difference is that it doesn't ask. You hand it "lunch with Ana next Friday", it has just come out of a very long sleep, and it calmly writes down a date. The date is well formatted. It's even a Friday, if you're lucky.
+
+**It might be a Friday from the year the training data ended.**
+
+---
+
+## The feature everybody builds
+
+Natural language input is the first AI feature most apps get. Type a sentence, get a task, an event, or a reminder. The prompt looks like this:
+
+```text
+Extract the event from the user's message.
+Return JSON with "title" and "date" (YYYY-MM-DD).
+```
+
+You try it with "Dentist on March 3, 2027" and it works. You try "Dentist tomorrow" and get a date back. It parses, the screen fills in, and the demo goes great.
+
+The trouble is that nothing in that request says when "now" is. A model has no clock. The chat apps you use every day usually slip the date into their own instructions, which is why the assistant in your browser seems to know it's Tuesday. **When you call an API directly, assume nobody did that for you.**
+
+So the model does what models do with a gap. It fills it with something plausible.
+
+---
+
+## Fix one: tell it what day it is
+
+The obvious repair is to put the date in the prompt, and you should. Just be specific, because "today" has more parts than it seems:
+
+```text
+Current date: Wednesday, 2027-03-10
+User time zone: Europe/Zagreb
+```
+
+Include the weekday. Without it, the model has to work out that March 10 is a Wednesday before it can even start on "next Friday". That's one more sum it can get wrong for no reason.
+
+Get the date from the **user's** time zone, not your server's. At 00:30 in Zagreb in winter, a server running on UTC still thinks it's yesterday. "Tomorrow" then resolves to today, and the only people who see the bug are the ones planning their life after midnight. They're also the people least equipped to deal with it.
+
+And mind where you put it. A timestamp with seconds at the top of your system prompt changes on every request, and prompt caches match from the start. [One changed line early on throws away the cache for everything after it](/blog/changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input). Keep the long, stable instructions first, and put the date near the end, next to the user's message.
+
+---
+
+## Why that's still not enough
+
+With the date in the prompt, a good model will get most of these right. "Most" is the uncomfortable word. There are two problems left, and a better model only helps with one.
+
+**The first is arithmetic.** "Three weeks from Thursday" is counting across a month boundary. Models can do it, the way I can do it in my head, and I wouldn't bet your dentist appointment on either of us. When it goes wrong, nothing looks broken. You get a valid date in the right format that's off by a day or a week.
+
+**The second is that the user didn't tell you.** It's Wednesday, and someone types "next Friday". Is that in two days or in nine? Ask five people and you'll start an argument. Ask a model and it'll pick one, and it won't mention that there was a choice.
+
+No schema catches either of those. [Validating the JSON](/blog/llm-json-output-truncated-max-tokens-validate-repair) tells you the shape is right. It can't tell you it's the wrong Friday.
+
+---
+
+## Let the model read. Let Calendar count.
+
+There are two jobs hiding in this feature. Understanding that "Fri after this one", "petak" and "end of the week, Friday I mean" are all about a Friday is a language job, and the model is brilliant at it. Turning that into a date is a calendar job, and your phone has shipped with a very good calendar for years.
+
+So **stop asking for a date**. Ask what kind of date phrase it was:
+
+```text
+Find the date phrase in the user's message and classify it.
+Do not calculate any dates.
+
+kind: "absolute" | "weekday" | "offset" | "none"
+quote: the exact words from the message, or "" if none
+For absolute: year (null if not stated), month, day
+For weekday: weekday, and which: "this" | "next"
+  A bare weekday ("on Friday") counts as "this".
+For offset: value and unit ("day" | "week" | "month")
+  "today" is 0 days, "tomorrow" is 1 day.
+```
+
+"Lunch with Ana next Friday" comes back as this:
+
+```json
+{ "kind": "weekday", "quote": "next Friday", "weekday": "friday", "which": "next" }
+```
+
+Look at what's missing. There's no date in there, so there's no date to get wrong. The model no longer needs to know what day it is at all, which also takes care of the caching question.
+
+On the Swift side it's a plain `Decodable`:
+
+```swift
+struct DateMention: Decodable {
+    enum Kind: String, Decodable { case absolute, weekday, offset, none }
+    enum Which: String, Decodable { case this, next }
+    enum Unit: String, Decodable { case day, week, month }
+    enum Weekday: String, Decodable, CaseIterable {
+        case sunday, monday, tuesday, wednesday, thursday, friday, saturday
+
+        // Calendar counts weekdays from 1, starting on Sunday.
+        var number: Int { Self.allCases.firstIndex(of: self)! + 1 }
+    }
+
+    var kind: Kind
+    var quote: String
+    var year: Int?
+    var month: Int?
+    var day: Int?
+    var weekday: Weekday?
+    var which: Which?
+    var value: Int?
+    var unit: Unit?
+}
+```
+
+---
+
+## The resolver is allowed to say "I'm not sure"
+
+This is the part I'd protect in code review. The result isn't a `Date?`. It has a case for "there are two honest answers":
+
+```swift
+enum Resolution: Equatable {
+    case exact(Date)
+    case ambiguous([Date])
+    case unresolved
+}
+
+struct DateResolver {
+    var calendar: Calendar   // Gregorian, in the user's time zone
+    var now: Date
+
+    private var today: Date { calendar.startOfDay(for: now) }
+
+    func resolve(_ mention: DateMention) -> Resolution {
+        switch mention.kind {
+        case .none:
+            return .unresolved
+
+        case .offset:
+            guard let value = mention.value, let unit = mention.unit else {
+                return .unresolved
+            }
+            switch unit {
+            case .day:   return exact(adding: .day, value)
+            case .week:  return exact(adding: .day, value * 7)
+            case .month: return exact(adding: .month, value)
+            }
+
+        case .weekday:
+            guard let weekday = mention.weekday else { return .unresolved }
+            return resolve(weekday, which: mention.which ?? .this)
+
+        case .absolute:
+            return resolveAbsolute(mention)
+        }
+    }
+
+    private func exact(adding component: Calendar.Component, _ value: Int) -> Resolution {
+        calendar.date(byAdding: component, value: value, to: today)
+            .map { Resolution.exact($0) } ?? .unresolved
+    }
+}
+```
+
+Weekdays are where the argument lives, so the rule gets written down once, where everybody can see it:
+
+```swift
+extension DateResolver {
+    private func resolve(
+        _ weekday: DateMention.Weekday,
+        which: DateMention.Which
+    ) -> Resolution {
+        let current = calendar.component(.weekday, from: today)
+        let daysAhead = (weekday.number - current + 7) % 7
+
+        guard
+            let soonest = calendar.date(byAdding: .day, value: daysAhead, to: today),
+            let weekAfter = calendar.date(byAdding: .day, value: 7, to: soonest)
+        else { return .unresolved }
+
+        if which == .this { return .exact(soonest) }
+
+        // "Next Friday", said on a Friday, isn't today.
+        if daysAhead == 0 { return .exact(weekAfter) }
+
+        // There's still a Friday left this week, so people will disagree.
+        if calendar.isDate(soonest, equalTo: today, toGranularity: .weekOfYear) {
+            return .ambiguous([soonest, weekAfter])
+        }
+        return .exact(soonest)
+    }
+}
+```
+
+You may disagree with my rule. Good. It's in one function, and you can change it. Try doing that with a rule that lives somewhere inside a model's weights.
+
+Absolute dates have their own trap, the missing year. "March 3" typed in December means next March, and "February 30" means someone needs a coffee:
+
+```swift
+extension DateResolver {
+    private func resolveAbsolute(_ mention: DateMention) -> Resolution {
+        guard let month = mention.month, let day = mention.day else {
+            return .unresolved
+        }
+        let thisYear = calendar.component(.year, from: today)
+        let years = mention.year.map { [$0] } ?? [thisYear, thisYear + 1]
+
+        for year in years {
+            let parts = DateComponents(year: year, month: month, day: day)
+            guard parts.isValidDate(in: calendar),
+                  let date = calendar.date(from: parts) else { continue }
+            if mention.year != nil || date >= today { return .exact(date) }
+        }
+        return .unresolved
+    }
+}
+```
+
+The `isValidDate` check matters. Without it, `Calendar` will happily roll February 30 forward into March, and you've replaced a confused model with a confused calendar.
+
+---
+
+## Ask, but only when it's worth asking
+
+`.ambiguous` isn't an error. It's two buttons:
+
+> **Which Friday?** Mar 12 · Mar 19
+
+One tap, no typing. That's a much better experience than a confident wrong answer that the user finds out about when Ana is sitting alone in a restaurant.
+
+For `.exact`, still show the result in words before saving, weekday included. "Fri, Mar 12" is easy to check at a glance. "2027-03-12" isn't, because nobody knows what day that is. Including, as we've established, the model.
+
+There's one more cheap check. The model returned a `quote`, so make sure it's really in the message:
+
+```swift
+func isGrounded(_ mention: DateMention, in message: String) -> Bool {
+    mention.kind == .none
+        || (!mention.quote.isEmpty
+            && message.localizedCaseInsensitiveContains(mention.quote))
+}
+```
+
+If the quote isn't there, the model made up a date phrase, and you can treat it as "no date given". It won't catch everything, but it costs one line and no tokens to speak of.
+
+---
+
+## Now you can actually test it
+
+"Extract the date" was miserable to test, because the right answer changed every morning. Split in two, each half is normal. The resolver gets a fixed `now` and never touches a network:
+
+```swift
+import Foundation
+import Testing
+
+@Test func nextFridaySaidOnAWednesdayIsAmbiguous() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "Europe/Zagreb"))
+    calendar.firstWeekday = 2
+
+    func date(_ day: Int, hour: Int = 0) throws -> Date {
+        try #require(calendar.date(from:
+            DateComponents(year: 2027, month: 3, day: day, hour: hour)))
+    }
+
+    // March 10, 2027 is a Wednesday.
+    let resolver = DateResolver(calendar: calendar, now: try date(10, hour: 9))
+    let mention = DateMention(
+        kind: .weekday, quote: "next Friday", weekday: .friday, which: .next
+    )
+
+    #expect(resolver.resolve(mention) == .ambiguous([try date(12), try date(19)]))
+}
+```
+
+The model half gets a list of phrases and the classification you expect for each. Those answers don't expire, so they can go straight into [a small golden set you rerun whenever the model changes](/blog/llm-feature-golden-set-evals-model-alias-swap). Add the nasty ones: "Friday the 13th", "not this Friday, the one after", a message with two dates, a message with none.
+
+"The one after" is worth a thought, by the way. My little schema can't express it. That's fine as long as it ends up as a question to the user and not as a guess, so decide what your prompt should do with phrases that don't fit.
+
+---
+
+## When this is overkill
+
+If you're building a chat toy where the date is decoration, put the current date in the prompt and move on with your life. If your input is always English and simple, you might not need a model at all: `NSDataDetector` has been finding dates in text since long before any of this was fashionable. Give it a try first.
+
+But once a wrong date costs somebody something, like a missed appointment or a late invoice, split the job. And store a day as a day. If the user never gave a time, [saving it as midnight somewhere is a separate way to lose a day](/blog/date-only-birthday-stored-as-date-time-zone-shift-swift).
+
+This goes beyond dates. Totals, currency conversion, ages, durations: if there's an exact answer and your platform can compute it, have the model pull out the ingredients and do the cooking yourself. Knowing [what to ask for in the first place](/learn/anatomy-of-a-good-prompt) is most of the work.
+
+So on Monday, open your prompt and search it for today's date. If it isn't there, your app has been asking a coma patient to manage people's calendars. If it is, ask why the model is the one counting.
