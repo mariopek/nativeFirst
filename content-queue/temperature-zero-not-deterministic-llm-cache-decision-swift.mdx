@@ -1,0 +1,209 @@
+---
+title: "I Set Temperature to 0. The Same Receipt Still Landed in Two Different Categories."
+description: "Temperature 0 doesn't make an LLM API deterministic. Here's why identical requests can return different answers (it's mostly about who else is on the server), why seeds only partly help, and how to build around it: save the decision, key the cache properly, replay responses in unit tests, and measure which inputs flip."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Evals", "Testing", "Swift"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1522069213448-443a614da9b6?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Two translucent red casino dice with white dots on a black surface"
+---
+
+{/*
+SEO keywords: temperature 0 not deterministic, LLM nondeterminism, same prompt different output,
+LLM API seed parameter system_fingerprint, batch size LLM inference nondeterminism,
+testing nondeterministic LLM output, cache LLM responses Swift, LLM classification flips category,
+record replay LLM tests, Swift Testing LLM
+Internal linking plan: llm-feature-golden-set-evals-model-alias-swap (evals and pinning),
+swift-actor-reentrancy-not-a-lock (why the service stores a Task),
+llm-as-judge-position-bias-swap-order-pairwise-eval (another way models flip),
+set-dictionary-iteration-order-hash-seed-swift (nondeterminism closer to home),
+course /learn/unit-testing-with-ai
+No app mention. Evergreen: sources are the Thinking Machines article, Anthropic glossary, OpenAI docs.
+*/}
+
+Anton Chigurh flips a coin in a gas station and tells the owner to call it. At least the owner knew a coin was involved.
+
+My version had less menace and more receipts. I had a small expense tracker that asked a model to put each purchase into a category. Temperature 0, short prompt, seven allowed answers. "Station Café, €11.40" came back as **Food**. I reopened the screen, the app asked again, and the same receipt was now **Travel**.
+
+Same model, same prompt, same bytes in the request. I went looking for the bug in my code for longer than I'd like to admit, because I believed something a lot of us believe: temperature 0 means the same input gives the same output.
+
+It doesn't. The vendors even say so.
+
+---
+
+## What Temperature 0 Actually Promises
+
+A model doesn't produce a word. It produces a score for every token it knows, and then something has to pick one. Temperature controls that pick. High temperature spreads the odds around. **Temperature 0 means "always take the top score."**
+
+So the picking step has no dice in it. But the scores themselves can move a tiny bit between two identical requests. If the top two candidates are nearly tied, a tiny bit is enough to swap them.
+
+Anthropic's docs put it plainly in [the glossary](https://platform.claude.com/docs/en/about-claude/glossary): even at temperature 0, results won't be fully deterministic, and identical inputs can produce different outputs across API calls. OpenAI's docs offer a `seed` parameter and [describe the result](https://developers.openai.com/api/docs/guides/advanced-usage) as "(mostly) deterministic."
+
+That "(mostly)" is carrying a lot of weight.
+
+---
+
+## The Dice Are Other People
+
+Here's the part that surprised me. Start with something you can paste into a playground:
+
+```swift
+let a = (0.1 + 1e20) - 1e20   // 0.0
+let b = 0.1 + (1e20 - 1e20)   // 0.1
+```
+
+Same three numbers, different order, different answer. Floating-point addition rounds at every step, so the order matters. A model does an absurd number of these additions per token.
+
+For a long time the usual explanation stopped there: GPUs are parallel, things finish in random order, shrug. [Thinking Machines Lab dug further](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) and found that the main culprit is more mundane. **It's batch size.**
+
+An inference server doesn't process your request alone. It groups it with whatever else arrived around the same time. The math kernels split up their additions differently depending on how big that group is. Different split, different order, slightly different scores.
+
+So your output depends on how busy the server was. Nobody else's data leaks into your answer, but the *number* of other people in line can nudge it. It's like a restaurant where your steak comes out a little different depending on how many tables are full.
+
+They measured it, too. They asked one open-weight model the same question 1,000 times at temperature 0 and got **80 different completions**. The first 102 tokens matched in every single one. At token 103, 992 runs said "Queens, New York" and 8 said "New York City." After that, the texts went their separate ways.
+
+That's the shape of the problem. It's stable, stable, stable, and then there's one near-tie.
+
+---
+
+## Why a Classifier Makes It Worse
+
+In a paragraph of prose, a flipped token gives you a synonym. Nobody notices.
+
+In a classifier, the whole answer is about one token long. "Station Café" really is somewhere between Food and Travel, so the two scores sit close together, and a rounding difference decides. **The inputs that flip are the ones that were ambiguous in the first place.**
+
+"Can I fix it with a seed?" Not really. A seed controls the random pick, and at temperature 0 there's no random pick left to control. It can't touch the batch size. And some reasoning models don't accept a temperature setting at all.
+
+It can be fixed on the server side. The same article shows a deterministic setup, at some cost in speed. If you host your own model, it's worth a read. If you're calling somebody's API, that isn't your knob.
+
+So stop trying to make the model repeat itself, and stop asking it twice.
+
+---
+
+## Fix 1: Save the Decision
+
+My real bug wasn't the flip. It was that **I treated a model call like a pure function**, something I could recompute whenever a view appeared. A model's answer is closer to a decision somebody made at 2:14 PM. You write those down.
+
+```swift
+import Foundation
+
+enum ExpenseCategory: String, Codable, Sendable, CaseIterable {
+    case food, travel, office, software, health, other, unsure
+}
+
+struct DecisionKey: Hashable, Codable, Sendable {
+    let input: String
+    let model: String
+    let promptVersion: String
+}
+
+protocol DecisionStore {
+    func decision(for key: DecisionKey) throws -> ExpenseCategory?
+    func save(_ category: ExpenseCategory, for key: DecisionKey) throws
+}
+
+protocol Classifier: Sendable {
+    func classify(_ input: String) async throws -> ExpenseCategory
+}
+
+actor CategoryService {
+    private let store: any DecisionStore
+    private let classifier: any Classifier
+    private let model: String
+    private let promptVersion: String
+    private var inFlight: [DecisionKey: Task<ExpenseCategory, Error>] = [:]
+
+    init(
+        store: sending any DecisionStore,
+        classifier: any Classifier,
+        model: String,
+        promptVersion: String
+    ) {
+        self.store = store
+        self.classifier = classifier
+        self.model = model
+        self.promptVersion = promptVersion
+    }
+
+    func category(for input: String) async throws -> ExpenseCategory {
+        let key = DecisionKey(input: input, model: model, promptVersion: promptVersion)
+
+        if let saved = try store.decision(for: key) { return saved }
+        if let running = inFlight[key] { return try await running.value }
+
+        let task = Task {
+            let result = try await classifier.classify(input)
+            try store.save(result, for: key)
+            return result
+        }
+        inFlight[key] = task
+        defer { inFlight[key] = nil }
+        return try await task.value
+    }
+}
+```
+
+Two details matter here.
+
+**The key includes the model and the prompt version.** Leave those out and you'll ship a better prompt, then wonder why nothing changed.
+
+**The `inFlight` dictionary isn't optional.** Two views can ask about the same receipt at the same moment, and [an actor won't stop them from interleaving](/blog/swift-actor-reentrancy-not-a-lock) at the `await`. Without it you'd make two calls, get two answers, and be right back in the gas station.
+
+Then there's the rule that isn't in the code. Once a category is attached to a user's expense, **store it on the expense itself.** The cache can be invalidated by a new prompt. The user's March report shouldn't be. If you want to reclassify old records, do it on purpose and show what changed.
+
+---
+
+## Fix 2: Give the Near-Ties Somewhere to Go
+
+Notice the `unsure` case in that enum. My first version didn't have one, so the model had to pick a side on every receipt, including the ones where I couldn't have picked a side myself.
+
+Tell the model in the prompt when to use it: "If two categories fit equally well, answer `unsure`." Then show the user two buttons. One tap, and the answer comes from the only person who knows whether that sandwich was a business trip.
+
+This won't catch everything. There's now a boundary between "food" and "unsure" that can flip too. But flipping between an answer and a question is a much cheaper mistake than flipping between two confident answers.
+
+---
+
+## Fix 3: Test Two Different Things Separately
+
+An exact-match test against a live model is a flaky test with an invoice attached. Split it.
+
+**Your code gets a recorded response.** Save a real reply once, commit it, and replay it. Parsing, saving, and UI logic should be tested without a network, and they should pass every time.
+
+**The model gets measured, not asserted.** You're after a rate, so run each case more than once:
+
+```swift
+struct Stability: Sendable {
+    let input: String
+    let counts: [ExpenseCategory: Int]
+
+    var isStable: Bool { counts.count == 1 }
+}
+
+func measureStability(
+    of input: String,
+    runs: Int = 10,
+    using classifier: any Classifier
+) async throws -> Stability {
+    var counts: [ExpenseCategory: Int] = [:]
+    for _ in 0..<runs {
+        counts[try await classifier.classify(input), default: 0] += 1
+    }
+    return Stability(input: input, counts: counts)
+}
+```
+
+Call the classifier directly here, not `CategoryService`. Otherwise you'll measure your cache, get a perfect score, and feel wonderful for no reason.
+
+Ten matching runs don't prove an input is stable. Remember the 8 out of 1,000. But an input that splits 6 to 4 tells you something useful: the prompt is vague there, or the categories overlap. Fix the wording, then measure again.
+
+These cases belong next to your [golden set](/blog/llm-feature-golden-set-evals-model-alias-swap), and the same thinking applies when a model does the grading, since [judges flip too](/blog/llm-as-judge-position-bias-swap-order-pairwise-eval). If you're setting up that kind of split for the first time, the [unit testing with AI lesson](/learn/unit-testing-with-ai) covers the half that should be boring.
+
+---
+
+## So Is Temperature 0 Useless?
+
+No. I still use it for extraction and classification. It removes the biggest source of variation, and most inputs will come back the same almost every time. It just isn't a guarantee, and "almost every time" across thousands of users means somebody gets the other answer today.
+
+We've been here before, honestly. Swift [shuffles your dictionary order on every launch](/blog/set-dictionary-iteration-order-hash-seed-swift) partly so you can't build on an order that was never promised. LLM APIs offer no such courtesy. They'll behave for a week, and then flip on the one receipt your user is looking at.
+
+On Monday, search your project for every place that calls a model from something that runs more than once: a view appearing, a refresh, a retry. For each one, ask what happens if the second answer is different. If you don't like the answer, write the first one down.
