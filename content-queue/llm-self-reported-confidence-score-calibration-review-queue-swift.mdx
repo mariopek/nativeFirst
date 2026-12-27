@@ -1,0 +1,197 @@
+---
+title: "I Asked the Model How Sure It Was. It Said 95% About Almost Everything."
+description: "Adding a confidence field to your LLM's JSON output feels responsible, but the number is generated text, not a measurement. Here's what the research says about verbalized confidence, how to check yours with a small Swift calibration table, and the checks that make a better human review queue."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Evals", "Structured Output", "Swift"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1503847526538-824483d02f15?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Close-up of a round analog kitchen thermometer with an orange needle, clipped to a metal jug"
+---
+
+{/*
+SEO keywords: LLM confidence score, LLM self-reported confidence, verbalized confidence calibration,
+LLM overconfident, human in the loop review threshold, structured output confidence field,
+logprobs vs confidence, LLM data extraction validation, invoice extraction LLM, Swift LLM evals
+Internal linking plan: llm-json-output-truncated-max-tokens-validate-repair (validating output),
+llm-feature-golden-set-evals-model-alias-swap (labeled cases),
+temperature-zero-not-deterministic-llm-cache-decision-swift (agreement between runs),
+character-isnumber-unicode-digits-int-parse-nil-swift (ASCII digits),
+course /learn/unit-testing-with-ai
+No app mention. Evergreen: sources are Xiong et al. (arXiv 2306.13063), the GPT-4 technical report,
+and Anthropic's OpenAI-compatibility docs. Swift is written, not run.
+*/}
+
+C-3PO tells Han Solo that the odds of surviving an asteroid field are approximately 3,720 to 1. Nobody ever asks him how he got that number.
+
+I should have asked. I was building a small tool that reads supplier bills and pulls out the vendor, the due date, and the total. Models get these wrong sometimes, so I did the responsible thing and added one more field to the JSON: `confidence`. Anything under 80 would go to a human. Everything else would sail through.
+
+The review queue stayed empty. I was very pleased with myself, right up until I found a bill where the model had picked the subtotal instead of the total. **Confidence: 95.**
+
+---
+
+## That Number Isn't a Reading
+
+A thermometer has something inside it that responds to heat. A `confidence` field has nothing like that behind it by default. The model writes `95` the same way it writes the vendor name: token by token, producing what plausibly comes next. You asked for a number that looks like confidence, and you got one.
+
+That doesn't make it pure noise. But it does mean nobody calibrated it for you.
+
+There's a good paper on this, [Can LLMs Express Their Uncertainty?](https://arxiv.org/abs/2306.13063) The authors asked several models to state their confidence and then checked the answers. The stated values mostly landed **between 80% and 100%, usually in multiples of 5**, and the actual accuracy was well below what the models claimed. Their guess is that the models are imitating how people talk about being sure.
+
+Which fits. Nobody writes "I'm about 43% confident" in an email.
+
+The models in that paper are old by now, and the authors found that bigger models did better, though still far from ideal. Yours may be better again. The point is that you don't know, and a threshold of 80 against a number that rarely drops below 80 is a smoke detector with no battery.
+
+---
+
+## "Can't I Just Use Logprobs?"
+
+Sometimes. Log probabilities are the real scores behind each token, so they're at least a measurement of *something*. If your provider exposes them and your answer is a single token, like a category label, they're worth trying.
+
+There are three catches.
+
+**You may not get them.** Support varies by vendor and by model. Anthropic's [OpenAI-compatible endpoint](https://platform.claude.com/docs/en/api/openai-sdk), for example, documents `logprobs` as ignored.
+
+**They measure the token, not the truth.** A high score means "this is the text I'd write here." For a total spread over several tokens inside a JSON object, turning that into "this amount is correct" takes real work.
+
+**Training can bend them.** OpenAI's [GPT-4 technical report](https://arxiv.org/abs/2303.08774) says the pre-trained model was highly calibrated, and that post-training reduced it. The step that made the model pleasant to talk to also made it worse at knowing when it's wrong. I've worked with people like that.
+
+---
+
+## Check Yours Before You Delete It
+
+You don't have to take the paper's word for it. If you have a [golden set](/blog/llm-feature-golden-set-evals-model-alias-swap) with known answers, this takes ten minutes. Run the cases, note the stated confidence, note whether the answer was right, and group them.
+
+```swift
+struct GradedAnswer: Sendable {
+    let statedPercent: Int
+    let isCorrect: Bool
+}
+
+struct ConfidenceRow: Sendable {
+    let statedPercent: Int
+    let count: Int
+    let actualPercent: Double
+}
+
+func confidenceTable(_ answers: [GradedAnswer]) -> [ConfidenceRow] {
+    Dictionary(grouping: answers, by: \.statedPercent)
+        .map { stated, group in
+            let correct = group.filter(\.isCorrect).count
+            return ConfidenceRow(
+                statedPercent: stated,
+                count: group.count,
+                actualPercent: 100 * Double(correct) / Double(group.count)
+            )
+        }
+        .sorted { $0.statedPercent < $1.statedPercent }
+}
+```
+
+I group by the exact value instead of using neat ranges, because the model tends to use only a handful of values anyway. You'll be reading a very short table. Here's a made-up one, to show what to look for:
+
+| Model said | Cases | Actually right |
+|---|---|---|
+| 85 | 6 | 67% |
+| 90 | 41 | 88% |
+| 95 | 148 | 89% |
+
+Ask two questions of it.
+
+**Do the numbers match?** Here, 95 means 89. That alone is fixable. If the gap is steady, you just learn that "95" is this model's word for 89.
+
+**Do the wrong answers score lower?** This is the one that matters for a review queue, and it's where this table falls apart. 90 and 95 are right about equally often, so no threshold between them separates good answers from bad ones. The 85 row looks promising, but it's six cases. One different answer moves it by 17 points.
+
+If your table does show a clear drop, great, keep the field and use the threshold *your data* gives you. Then run it again whenever you change the model or the prompt, because the scale can move with either one.
+
+---
+
+## Ask for Things You Can Check
+
+What fixed my tool was a different question. "How sure are you?" can't be verified. **"Where did you see it?" can.**
+
+So the model now returns the amount, the exact text it read the amount from, and the pieces that should add up to it:
+
+```swift
+struct BillExtraction: Codable, Sendable {
+    let vendor: String
+    let totalCents: Int
+    let totalQuote: String        // copied exactly from the bill
+    let lineItemCents: [Int]
+    let taxCents: Int
+}
+
+enum ReviewReason: Sendable, Equatable {
+    case quoteNotFound
+    case quoteDoesNotMatchTotal
+    case itemsDoNotAddUp(expected: Int, got: Int)
+}
+
+func reviewReasons(
+    for bill: BillExtraction,
+    sourceText: String
+) -> [ReviewReason] {
+    var reasons: [ReviewReason] = []
+
+    if bill.totalQuote.isEmpty || !sourceText.contains(bill.totalQuote) {
+        reasons.append(.quoteNotFound)
+    }
+
+    let digits = bill.totalQuote.filter { $0.isASCII && $0.isNumber }
+    let total = String(bill.totalCents)
+    if digits != total && digits + "00" != total {
+        reasons.append(.quoteDoesNotMatchTotal)
+    }
+
+    let sum = bill.lineItemCents.reduce(0, +) + bill.taxCents
+    if sum != bill.totalCents {
+        reasons.append(.itemsDoNotAddUp(expected: bill.totalCents, got: sum))
+    }
+
+    return reasons
+}
+```
+
+An empty array means the bill goes through. Anything else goes to a person, along with the reason.
+
+The digit comparison is crude on purpose. "€1.240,00" and "$1,240.00" both reduce to `124000`, so I don't have to care which country the bill came from. The `+ "00"` handles bills that print a bare "1,240". (The `isASCII` check is there because [`isNumber` accepts a lot more than 0 through 9](/blog/character-isnumber-unicode-digits-int-parse-nil-swift).) Odd formats will fail and land in review, which is the right direction to fail in.
+
+My subtotal bug? The quote check passes, because the subtotal really is printed on the bill. The sum check catches it, because the items plus tax don't match. **No single check is enough, and each one covers something the others miss.**
+
+Two honest limits. This assumes you have the bill's text to search. If you send the model a photo, you'll need separate OCR for the quote check to mean anything. And real bills have discounts, shipping, and tax-inclusive prices, so add those fields, or your queue will fill up with perfectly correct bills.
+
+It's the same idea as [validating JSON that parses but lies](/blog/llm-json-output-truncated-max-tokens-validate-repair): the shape is the model's job, the truth is yours.
+
+---
+
+## When There's Nothing to Add Up
+
+Not every task comes with arithmetic. "Is this support message angry?" has no line items.
+
+**Ask twice and compare.** Use two differently worded prompts, or two different models, and send disagreements to a human. It costs you a second call, and it finds the genuinely ambiguous cases. It's the same thing I ran into when [one receipt landed in two categories](/blog/temperature-zero-not-deterministic-llm-cache-decision-swift). But agreement isn't proof. Two models can share a blind spot and be wrong in perfect harmony.
+
+**Give it a way out.** An `unsure` option in the enum often beats a number. It's still self-reported, so test it like everything else, but at least it's a decision instead of a decimal.
+
+---
+
+## Audit the Ones That Passed
+
+This is the step I skipped, and it's the reason my empty queue looked like good news. If humans only see the flagged items, **you never hear about the confident mistakes.** They go straight past you, looking exactly like successes.
+
+So send a random slice of the approved ones to review too:
+
+```swift
+func needsHuman(
+    reasons: [ReviewReason],
+    auditRate: Double = 0.03
+) -> Bool {
+    !reasons.isEmpty || Double.random(in: 0..<1) < auditRate
+}
+```
+
+Call it once per bill and save the result, or the same bill will wander in and out of the queue. Three percent is a starting point, not science. Go higher for the first few weeks, or when a mistake costs real money.
+
+Every audited bill is also a labeled example, so your golden set grows on its own. The checks themselves are plain functions with no network in sight, which makes them a perfect first target if you're following the [unit testing with AI lesson](/learn/unit-testing-with-ai).
+
+One last thing: don't show the percentage to users. "95% confident" looks like a promise, and nobody knows what to do with it. "The items add up to €1,190, but the total says €1,240" tells them exactly where to look.
+
+On Monday, search your prompts for the word `confidence`. If you find it, look at the last hundred values it returned. If they're all 90 and 95, you don't have a safety net. You have C-3PO, and he's feeling good about this one.
