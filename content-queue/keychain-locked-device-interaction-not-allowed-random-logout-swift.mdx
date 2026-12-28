@@ -1,0 +1,261 @@
+---
+title: "Your App Logs People Out Overnight. The Token Is Still in the Keychain. The Phone Was Just Locked."
+description: "Keychain items default to kSecAttrAccessibleWhenUnlocked, so a background task on a locked iPhone gets errSecInteractionNotAllowed (-25308) instead of the token. If your load() returns nil for every failure, that looks exactly like a signed-out user. Here's how to tell the two apart in Swift, pick the right accessibility class, and migrate the items you already shipped."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["iOS Development", "Swift", "Keychain", "Security", "Background Tasks"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1566254488277-aebfe9ebb6a8?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A closed circular bank vault door with its locking bolts and mechanism exposed"
+---
+
+{/*
+SEO keywords: errSecInteractionNotAllowed swift, keychain -25308, keychain returns nil in background,
+kSecAttrAccessibleWhenUnlocked vs kSecAttrAccessibleAfterFirstUnlock, ios app randomly logs out users,
+keychain background task locked device, SecItemUpdate kSecAttrAccessible migrate, isProtectedDataAvailable,
+BGTaskScheduler keychain token
+Internal linking plan: keychain-vs-in-memory-token-storage-swift (the store whose load() has this flaw),
+bgtaskscheduler-background-refresh-actually-runs (who's running at 3 AM),
+guard-let-try-optional-swallows-errors-guard-do-catch-pitch (nil eating the reason),
+swift-networking-retry-token-refresh-request-deduplication (the refresh path),
+course /learn/debugging-with-ai
+No app mention. Evergreen.
+*/}
+
+Some bugs keep office hours. This one works nights.
+
+The reports all sound the same: "I have to log in again every morning." Not every user, not every morning. You try it on your desk and it never happens. You force-quit, relaunch, reboot, toggle airplane mode like you're performing an exorcism. The session survives everything.
+
+Of course it does. You're testing with the phone unlocked in your hand. **The bug needs the phone face down on a nightstand, locked, while your app does something in the background.**
+
+---
+
+## The Keychain Has a Bedtime
+
+Every Keychain item carries an accessibility class that says when it can be decrypted. If you don't set one, you get the default: `kSecAttrAccessibleWhenUnlocked`.
+
+Apple's description is short and literal. The data can be accessed only while the device is unlocked, and it's recommended for items you only need in the foreground. That's a good, strict default. It's also one you've chosen without noticing if your `SecItemAdd` dictionary doesn't mention accessibility at all.
+
+Now add a background refresh. At 3 AM the system wakes your app, your code asks for the session token, and `SecItemCopyMatching` answers with `errSecInteractionNotAllowed`, which is `-25308` in your logs. The documentation explains it as "Interaction with the Security Server is not allowed," a sentence that has never helped anyone.
+
+In this situation it means: **the item exists, and I can't open it right now.** Think of a bank at midnight. Your money's fine. The door's locked.
+
+---
+
+## The Read Isn't the Bug. The nil Is.
+
+A failed read at 3 AM shouldn't hurt anybody. The task gives up, tries again later, nobody notices. To turn it into a logout, you need one more ingredient, and most of us have written it:
+
+```swift
+func load() -> String? {
+    var result: AnyObject?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess, let data = result as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+```
+
+Look familiar? It should. It's essentially the `load()` from [my own post on Keychain token storage](/blog/keychain-vs-in-memory-token-storage-swift). That post picks a background-friendly accessibility class, so it dodges the common case. But the signature still has the flaw: every possible failure comes out as the same `nil`.
+
+Then somewhere upstream, a perfectly reasonable person writes this:
+
+```swift
+guard let token = store.load() else {
+    session.signOut()   // clears the Keychain, wipes caches, resets the UI
+    return
+}
+```
+
+"No token" means signed out. Makes sense. Except `nil` also means "the phone is locked," and `signOut()` helpfully deletes the token that was there all along. By morning the evidence is gone and the user is staring at a login screen.
+
+It's the same disease as [`guard let try?`](/blog/guard-let-try-optional-swallows-errors-guard-do-catch-pitch). The optional didn't lose the value. It lost the *reason*, and the reason was the whole story.
+
+---
+
+## Give the Failure a Name
+
+There are three answers to "do you have a token?", so the return type needs room for three.
+
+```swift
+import Foundation
+import Security
+
+enum KeychainRead {
+    case found(Data)
+    case missing
+    case locked
+}
+
+struct KeychainError: Error {
+    let status: OSStatus
+}
+
+struct KeychainItem {
+    let service: String
+    let account: String
+
+    var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    func read() throws -> KeychainRead {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data else {
+                throw KeychainError(status: errSecDecode)
+            }
+            return .found(data)
+        case errSecItemNotFound:
+            return .missing
+        case errSecInteractionNotAllowed:
+            return .locked
+        default:
+            throw KeychainError(status: status)
+        }
+    }
+}
+```
+
+The call site now has to have an opinion:
+
+```swift
+switch try item.read() {
+case .found(let data):
+    try await sync(using: data)
+case .missing:
+    session.signOut()
+case .locked:
+    return   // not signed out, just early
+}
+```
+
+**Only `errSecItemNotFound` means there's no token.** Everything else means you don't know, and "I don't know" is a terrible reason to delete someone's session. That includes the `default` branch: log the status and leave the session alone.
+
+---
+
+## Pick the Class on Purpose
+
+Telling the cases apart stops the logouts. It doesn't make the background task work. For that, the item needs a class that allows reads while the phone is locked.
+
+- **`kSecAttrAccessibleWhenUnlocked`** is the default. Use it for secrets you only touch while someone's looking at the screen.
+- **`kSecAttrAccessibleAfterFirstUnlock`** is readable from the first unlock after a restart until the next restart. Apple recommends it for items background code needs. A session token used by a refresh task belongs here.
+- **The `ThisDeviceOnly` variants** of both follow the same lock rules, but the item doesn't migrate to a new device with a backup. Good for keys tied to one phone, and a guaranteed re-login when someone upgrades theirs.
+
+There's a real trade here. An after-first-unlock item is reachable for longer, which is the point and also the cost. So don't flip everything over. If background code needs one refresh token, move that one and leave the rest on the strict setting.
+
+And `.locked` doesn't go away. If the phone restarts overnight, say for an automatic update, nobody has unlocked it yet, and after-first-unlock items are closed too. It's a much smaller window. It still exists.
+
+---
+
+## Fix the Tokens You Already Shipped
+
+This is the step that's easy to miss. Changing the constant in your `SecItemAdd` call only affects items added from now on. Everyone who's already signed in has an item with the old class, and they'll keep having the bug until something rewrites it.
+
+You don't have to delete and re-add. `SecItemUpdate` can change the accessibility attribute in place:
+
+```swift
+extension KeychainItem {
+    func allowBackgroundReads() throws {
+        let changes: [String: Any] = [
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, changes as CFDictionary)
+
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError(status: status)
+        }
+    }
+}
+```
+
+Call it when the app becomes active, because then the phone is unlocked and the old item can be opened. Running it from the background task would hit the very wall you're trying to remove.
+
+Two details worth guarding:
+
+**Keep `kSecAttrAccessible` out of your read query.** In a query, it's a filter. Search for after-first-unlock items and your old when-unlocked item doesn't match, so you get `errSecItemNotFound`. Congratulations, you've rebuilt the logout bug with better intentions.
+
+**Don't save by deleting first.** Delete-then-add is a popular upsert (yes, my earlier post does it as well), but if the add fails, the old token is already gone. Update first, and add only when the update says `errSecItemNotFound`:
+
+```swift
+extension KeychainItem {
+    func save(_ data: Data) throws {
+        let values: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        var status = SecItemUpdate(baseQuery as CFDictionary, values as CFDictionary)
+
+        if status == errSecItemNotFound {
+            let item = baseQuery.merging(values) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+    }
+}
+```
+
+This matters most if your server rotates refresh tokens. A [token refresh](/blog/swift-networking-retry-token-refresh-request-deduplication) that succeeds on the network and fails to save leaves you holding a token the server has already retired. Check that status and shout about it.
+
+---
+
+## Don't Reach for isProtectedDataAvailable
+
+UIKit has a property that looks like the answer: `UIApplication.shared.isProtectedDataAvailable`. It's tempting to check it first and skip the read when it's `false`.
+
+For this job it's the wrong question. It tells you about data that's sealed while the device is locked. Your after-first-unlock token can be perfectly readable while that property says `false`, so gating on it would switch off the background work you just fixed.
+
+Try the read and look at the status. The Keychain knows whether it can open the item, and it'll tell you, as long as you don't squash the answer into `nil`.
+
+---
+
+## Reproduce It Before You Celebrate
+
+Use a real device with a passcode. A simulator doesn't have a lock screen that behaves like somebody's actual phone, so a pass there tells you nothing.
+
+The cheapest way I know to test this is a debug-only button that waits, then reads:
+
+```swift
+#if DEBUG
+import UIKit
+
+@MainActor
+func readAfterLocking(_ item: KeychainItem) {
+    let taskID = UIApplication.shared.beginBackgroundTask()
+    Task {
+        try? await Task.sleep(for: .seconds(20))
+        do {
+            print("Keychain read:", try item.read())
+        } catch {
+            print("Keychain read failed:", error)
+        }
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+}
+#endif
+```
+
+Tap it, lock the phone, wait. The delay is deliberate, since the keys aren't necessarily thrown away the instant the screen goes dark. With the default class you're looking for `.locked`. After the migration, `.found`. (`Data` prints as a byte count, so the token itself stays out of your console. Keep it that way.)
+
+It also beats waiting for the system to schedule a real background task, which happens [when iOS feels like it](/blog/bgtaskscheduler-background-refresh-actually-runs) and not one minute sooner.
+
+---
+
+## What to Look for on Monday
+
+Search your project for `SecItemCopyMatching` and read what happens when the status isn't `errSecSuccess`. If the answer is `return nil`, follow that `nil` until you find out what it deletes. Then search for `kSecAttrAccessible`. If there are no results, you're on the default, and now you know what that default is.
+
+Using a wrapper library? Same two questions, someone else's code.
+
+And if you're feeding a vague "it logs me out sometimes" report to an assistant, give it the status code and the lock state along with the code. The [debugging with AI lesson](/learn/debugging-with-ai) goes into why that context matters so much. "Random logout" gets you a list of guesses. "`-25308` at 3 AM" gets you an answer.
+
+The token was there the whole night. Nobody asked it properly.
