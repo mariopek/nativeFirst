@@ -1,0 +1,258 @@
+---
+title: "You Streamed the LLM Response With bytes.lines. It Threw Away the Blank Lines the Protocol Runs On."
+description: "Server-sent events use an empty line to say 'this event is done.' Swift's URLSession bytes.lines never gives you empty lines, so a correct SSE parser sits there and dispatches nothing. Here's a small byte-level parser, plus the other streaming traps: errors that arrive after a 200, streams that just stop, and pings that keep a dead request alive."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Swift", "Streaming", "URLSession"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1517646287270-a5a9ca602e5c?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Black and white close-up of a kitchen faucet dripping one drop of water at a time"
+---
+
+{/*
+SEO keywords: stream LLM response Swift, server-sent events Swift URLSession, SSE parser Swift,
+AsyncLineSequence skips empty lines, bytes.lines blank line missing, URLSession AsyncBytes event stream,
+text/event-stream iOS, Claude API streaming Swift, overloaded_error mid stream, message_stop missing,
+LLM streaming timeout ping events
+Internal linking plan: swift-split-drops-empty-fields-csv-crlf (same "drops the empties" habit),
+llm-json-output-truncated-max-tokens-validate-repair (truncation and stop reasons),
+string-decoding-utf8-replacement-vs-string-data-encoding-nil-swift (cutting UTF-8 mid-character),
+ios-apps-leaking-llm-api-keys-llmjacking-2026 (why this goes through your server),
+course /learn/swiftui-in-practice-05-protocol-network-layer
+No app mention. Evergreen: no prices, no benchmark claims. Swift is written, not run.
+*/}
+
+I read the spec first. I'd like that on the record, because it's the reason my code didn't work.
+
+I was adding streaming to a chat screen, so the answer could trickle in instead of arriving after eleven seconds of spinner. Streaming LLM APIs mostly speak server-sent events, SSE is a tiny text format, and the spec is short. So I wrote a tidy parser that did exactly what it says. The request went out. A 200 came back. The bytes arrived. My parser produced **zero events**.
+
+The worst part is that the sloppy version from a random gist worked fine.
+
+---
+
+## The Blank Line Is the Whole Protocol
+
+Here's what comes down the wire:
+
+```text
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}
+
+```
+
+Fields are lines. You collect them as they come. Then you hit an empty line, and **the empty line means "that's one event, go."** The [spec](https://html.spec.whatwg.org/multipage/server-sent-events.html) says it outright: if the line is empty, dispatch the event. It's the period at the end of the sentence.
+
+And here's how pretty much everybody reads lines from a response in Swift:
+
+```swift
+let (bytes, response) = try await URLSession.shared.bytes(for: request)
+
+for try await line in bytes.lines {
+    if line.isEmpty {
+        dispatch()          // never runs
+    } else {
+        collect(line)
+    }
+}
+```
+
+`bytes.lines` is an `AsyncLineSequence`, and it doesn't hand you empty lines. It reads until a line break, and if there's nothing in the buffer, it shrugs and keeps going. Apple's documentation page describes it as "an asynchronous sequence of lines of text" and doesn't bring this up. You can see the logic in a [pull request](https://github.com/swiftlang/swift-corelibs-foundation/pull/3036) that proposed an open-source version for swift-corelibs-foundation: empty buffer, `continue`, next byte.
+
+So `line.isEmpty` is dead code. My parser spent the whole response waiting for a period from a type that strips punctuation.
+
+If this feels familiar, `split()` has the same habit, and it once [shifted every column in a CSV import](/blog/swift-split-drops-empty-fields-csv-crlf). Swift has a quiet grudge against emptiness.
+
+---
+
+## Why the Gist Works (Mostly)
+
+The version that floats around skips the protocol entirely:
+
+```swift
+for try await line in bytes.lines {
+    guard line.hasPrefix("data: ") else { continue }
+    handle(line.dropFirst(6))
+}
+```
+
+One `data:` line, one event. That holds up against LLM APIs that put each JSON payload on a single line, which is the usual practice. If you've shipped this, you don't need to cancel your evening.
+
+But you're leaning on a habit, not a rule. Three things can knock it over:
+
+- **An event can have several `data:` lines.** The spec says to join them with newlines. The gist hands you two halves of a JSON object and two decoding errors.
+- **The space after the colon is optional.** `data:{"type":...}` is perfectly legal. The gist ignores it, silently, forever.
+- **`lines` splits on more than newlines.** SSE knows three line endings: CR, LF, and CRLF. `AsyncLineSequence` also breaks on characters like U+2028, the Unicode line separator. JSON allows that character unescaped inside a string. If your server doesn't escape it, one odd character in the model's answer cuts your payload in half.
+
+That third one is the kind of bug that shows up once a month, for one user, who pasted something out of a PDF.
+
+---
+
+## Parse the Bytes. It's Forty Lines.
+
+`URLSession.AsyncBytes` is also a plain sequence of bytes. Skip `.lines` and split it yourself:
+
+```swift
+struct SSEEvent: Equatable {
+    var name: String
+    var data: String
+}
+
+struct SSEParser {
+    private var line: [UInt8] = []
+    private var name = ""
+    private var data: [String] = []
+    private var lastWasCR = false
+
+    mutating func consume(_ byte: UInt8) -> SSEEvent? {
+        defer { lastWasCR = (byte == 0x0D) }
+        switch byte {
+        case 0x0A where lastWasCR:
+            return nil                    // second half of a CRLF
+        case 0x0A, 0x0D:
+            return endLine()
+        default:
+            line.append(byte)
+            return nil
+        }
+    }
+
+    private mutating func endLine() -> SSEEvent? {
+        guard !line.isEmpty else { return dispatch() }
+        defer { line.removeAll(keepingCapacity: true) }
+
+        let colon = line.firstIndex(of: 0x3A) ?? line.endIndex
+        let field = String(decoding: line[..<colon], as: UTF8.self)
+        var value = line[colon...].dropFirst()
+        if value.first == 0x20 { value = value.dropFirst() }
+        let text = String(decoding: value, as: UTF8.self)
+
+        switch field {
+        case "event": name = text
+        case "data":  data.append(text)
+        default:      break               // comments, id, retry
+        }
+        return nil
+    }
+
+    private mutating func dispatch() -> SSEEvent? {
+        defer { name = ""; data = [] }
+        guard !data.isEmpty else { return nil }
+        return SSEEvent(
+            name: name.isEmpty ? "message" : name,
+            data: data.joined(separator: "\n")
+        )
+    }
+}
+```
+
+It ignores `id` and `retry`, which only matter for automatic reconnection, and a leading byte order mark, which I've decided is somebody else's problem.
+
+One detail is worth pointing out. The bytes only become a `String` once a full line is in. Decode chunks as they land and you'll eventually cut an emoji down the middle, and [`String(decoding:as:)` will hand you a � without complaint](/blog/string-decoding-utf8-replacement-vs-string-data-encoding-nil-swift).
+
+The parser also doesn't know what a network is, so the test is boring in the best way:
+
+```swift
+import Testing
+
+@Test(arguments: ["\n", "\r\n", "\r"])
+func blankLineEndsAnEvent(newline: String) {
+    let wire = ["event: a", "data: one", "data:two", "", "data: lost"]
+        .joined(separator: newline)
+
+    var parser = SSEParser()
+    let events = wire.utf8.compactMap { parser.consume($0) }
+
+    #expect(events == [SSEEvent(name: "a", data: "one\ntwo")])
+}
+```
+
+`data: lost` never gets its blank line, so it never becomes an event. That's not me being strict. The spec says to throw away an unfinished event when the stream ends.
+
+---
+
+## A 200 Is Not a Success
+
+With a normal request, you check the status code and you know how it went. With a stream, **the 200 only means it started.** The model hasn't written a word yet, and plenty can still go wrong.
+
+Anthropic's [streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming) spell this out. When the service is busy, an `overloaded_error` that would normally be an HTTP 529 can show up as an `error` event in the middle of a stream you already started rendering. The same page says to expect `ping` events anywhere, and to handle event types you've never heard of gracefully.
+
+So there are three endings, not two:
+
+```swift
+struct StreamPayload: Decodable {
+    struct Delta: Decodable { var text: String? }
+    struct Failure: Decodable { var type: String; var message: String }
+    var delta: Delta?
+    var error: Failure?
+}
+
+enum StreamError: Error {
+    case http(Int)
+    case server(type: String, message: String)
+    case endedEarly
+}
+
+func streamText(
+    _ request: URLRequest,
+    onText: (String) async -> Void
+) async throws {
+    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    guard status == 200 else { throw StreamError.http(status) }
+
+    var parser = SSEParser()
+    let decoder = JSONDecoder()
+
+    for try await byte in bytes {
+        guard let event = parser.consume(byte) else { continue }
+
+        switch event.name {
+        case "content_block_delta":
+            let payload = try decoder.decode(
+                StreamPayload.self, from: Data(event.data.utf8))
+            if let text = payload.delta?.text { await onText(text) }
+        case "error":
+            let payload = try decoder.decode(
+                StreamPayload.self, from: Data(event.data.utf8))
+            throw StreamError.server(
+                type: payload.error?.type ?? "unknown",
+                message: payload.error?.message ?? event.data)
+        case "message_stop":
+            return
+        default:
+            continue                      // ping, and whatever ships next year
+        }
+    }
+    throw StreamError.endedEarly
+}
+```
+
+The last line is the one people leave out. If the loop runs dry and you never saw `message_stop`, the answer is cut off. A proxy got bored, a server restarted, someone walked into an elevator. Without that `throw`, half a sentence gets saved to the database as the final answer, and it looks great until you read it.
+
+Other APIs mark the end differently, so check yours. The rule is the same: **the end of the bytes is not the end of the message.** And a stream that finishes properly can still be incomplete, because the model hit its token limit. That's a separate check on the stop reason, and I've [written about that one](/blog/llm-json-output-truncated-max-tokens-validate-repair).
+
+Also, that request should be going to your own server, not straight to the model provider with a key inside the app. [Plenty of apps got that wrong](/blog/ios-apps-leaking-llm-api-keys-llmjacking-2026), and streaming is no excuse.
+
+---
+
+## The Ping That Keeps a Dead Request Alive
+
+One more, because it's sneaky. `timeoutIntervalForRequest` isn't a limit on the whole request. It's how long URLSession will wait **for more data**, and the clock resets every time some arrives.
+
+For streaming that's mostly what you want. A long answer doesn't time out as long as it keeps moving. But a `ping` is data too. If the server sends pings while the model is stuck, your timeout never fires, and your user watches a blinking cursor until they give up on you as a person.
+
+So keep your own clock, and have it care about *text*, not bytes. Note when the last real delta arrived. If it's been too long, cancel the task and offer a retry. How long is too long depends on the model, since one that thinks before it answers can be quiet for a good while and be perfectly healthy. Pick the number from your own logs, not from a blog post. Including this one.
+
+---
+
+## What I'd Do Monday
+
+Search your project for `bytes.lines`. If it's reading a log file or a list of names, leave it alone; it's a lovely API. If it's reading an event stream, check three things: whether anything waits for an empty line, what happens when an `error` event arrives after the 200, and what happens when the stream simply stops.
+
+You can test that last one without waiting for bad luck. Put the stream behind a protocol, the way the [protocol-based network layer lesson](/learn/swiftui-in-practice-05-protocol-network-layer) does it, feed it a recording with the final event chopped off, and see what your app saves.
+
+Mine saved "The most important thing to remember is".
+
+I still don't know what it was.
