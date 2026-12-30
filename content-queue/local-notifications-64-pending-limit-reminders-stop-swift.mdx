@@ -1,0 +1,251 @@
+---
+title: "Your Reminder App Works for Eight Days, Then Goes Quiet. iOS Only Keeps 64 Pending Notifications."
+description: "iOS keeps at most 64 scheduled local notifications per app and drops the rest without telling you. Schedule a month of reminders up front and the later ones never fire. Here's how to use repeating triggers, plan a rolling window in Swift, and warn the user before the reminders run out."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["iOS Development", "Swift", "UserNotifications", "Local Notifications", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1563213126-a4273aed2016?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A hand filling a clear seven-day pill organizer with colorful tablets, next to an empty blister pack"
+---
+
+{/*
+SEO keywords: iOS 64 local notification limit, UNUserNotificationCenter pending limit, local notifications stop firing,
+UNCalendarNotificationTrigger repeats, schedule many local notifications Swift, pendingNotificationRequests count,
+reminder app notifications stop after a few days, rolling window notifications iOS
+Internal linking plan: bgtaskscheduler-background-refresh-actually-runs (background refresh is a bonus),
+adding-86400-seconds-is-not-adding-a-day-swift (why the planner uses Calendar),
+swift-actor-reentrancy-not-a-lock (two syncs overlapping),
+swift-testing-framework-xctest-migration-guide (the test),
+course /learn/working-with-system-frameworks
+No app mention. Evergreen. The limit is quoted from Apple's UILocalNotification docs. Swift is written, not run.
+*/}
+
+Some bugs crash on launch. This one waits eight days.
+
+Picture a pill reminder app. Eight doses a day, and the user taps "remind me for the next month." You loop over thirty days, build 240 notification requests, and hand them all to iOS. You test it that afternoon and the reminder shows up. You test it the next morning and it shows up again. You ship.
+
+On day nine, silence. No crash, no log, nothing in your analytics. The app just stops doing the one thing it was installed for, and the only person who could notice is the person relying on it to remember.
+
+---
+
+## Eight Times Eight Is Sixty-Four
+
+iOS caps how many local notifications an app can have waiting. Apple's wording, from the docs for the old `UILocalNotification` class: the system "keeps the soonest-firing 64 notifications" and discards the rest.
+
+Sixty-four slots, eight doses a day, eight days. The other 176 requests went in the bin.
+
+Two things make this nastier than it should be.
+
+**The number is documented in a strange place.** `UILocalNotification` has been deprecated since iOS 10. The page for the method you actually call today, `UNUserNotificationCenter.add(_:)`, doesn't mention a limit at all. You can read the modern documentation carefully and never learn that it exists.
+
+**Don't expect an error.** `add` can throw, so it's natural to assume that request number 65 would. The reports I've seen all describe the same thing: the call succeeds and the notification never comes. So don't use a clean `add` as proof that anything is scheduled. Ask instead:
+
+```swift
+import UserNotifications
+
+let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
+print("Pending:", pending.count)
+```
+
+If you scheduled 240 and that prints 64, you've found your bug. It takes two minutes, which is a lot less than eight days.
+
+One more detail: the cap is per app, not per feature. Your pill reminders, your "you haven't opened us in a week" nudge, and your colleague's refill alerts all share the same 64 slots.
+
+---
+
+## First, Check If You Can Just Repeat
+
+The same Apple page has a very useful parenthesis: a notification that reschedules itself counts as **one**.
+
+So if the reminder is the same every day, you don't need 30 requests per dose. You need one:
+
+```swift
+import UserNotifications
+
+func scheduleDaily(id: String, body: String, hour: Int, minute: Int) async throws {
+    let content = UNMutableNotificationContent()
+    content.title = "Time for your medicine"
+    content.body = body
+    content.sound = .default
+
+    let trigger = UNCalendarNotificationTrigger(
+        dateMatching: DateComponents(hour: hour, minute: minute),
+        repeats: true
+    )
+    let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+    try await UNUserNotificationCenter.current().add(request)
+}
+```
+
+Eight doses, eight slots, no end date. If this covers your app, stop here and go have lunch.
+
+It stops covering your app the moment one day has to differ from another. A repeating request is all or nothing. If someone takes their 8 PM pill at 7:30, you can't cancel *tonight's* reminder and keep tomorrow's; removing the request removes every future one. Same story if the text changes daily, or if the course ends on the 14th.
+
+At that point you need individual requests, and you're back to counting to 64.
+
+---
+
+## Treat iOS as a Window, Not a Database
+
+My mistake with this kind of code is always the same one: I treat the notification center as the place where the schedule *lives*. It isn't. It's a small tray by the door. The schedule lives in your own storage, and the tray holds the next few items.
+
+So the core is one boring function. Given the doses and the current time, which reminders should be in the tray right now?
+
+```swift
+import Foundation
+
+struct Dose: Sendable {
+    let id: String
+    let name: String
+    let hour: Int
+    let minute: Int
+}
+
+struct PlannedReminder: Equatable, Sendable {
+    let id: String
+    let body: String
+    let date: Date
+}
+
+enum ReminderPlanner {
+    /// Below 64 on purpose. Other features need slots too.
+    static let budget = 60
+
+    static func plan(
+        doses: [Dose],
+        handled: Set<String> = [],
+        now: Date,
+        calendar: Calendar
+    ) -> [PlannedReminder] {
+        let today = calendar.startOfDay(for: now)
+        var result: [PlannedReminder] = []
+
+        for offset in 0...budget {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { continue }
+            let c = calendar.dateComponents([.year, .month, .day], from: day)
+
+            for dose in doses {
+                guard let date = calendar.date(
+                    bySettingHour: dose.hour, minute: dose.minute, second: 0, of: day
+                ), date > now else { continue }
+
+                let id = "dose|\(dose.id)|\(c.year!)-\(c.month!)-\(c.day!)|\(dose.hour):\(dose.minute)"
+                guard !handled.contains(id) else { continue }
+                result.append(PlannedReminder(id: id, body: dose.name, date: date))
+            }
+        }
+
+        result.sort { ($0.date, $0.id) < ($1.date, $1.id) }
+        return Array(result.prefix(budget))
+    }
+}
+```
+
+**Sort everything together, then cut.** That's the important line. If you loop medicine by medicine and stop when you run out of slots, the first medicine gets two months of reminders and the last one gets none. Merging first means the next 60 things that should happen are the 60 things in the tray.
+
+**The identifiers are predictable.** Same dose, same day, same ID, every time. Apple documents that adding a request with an existing identifier replaces the old one, so running this twice doesn't give anyone two reminders. It also means "I already took it" is just an ID in the `handled` set.
+
+And it uses `Calendar` for the days, because [adding 86,400 seconds is not adding a day](/blog/adding-86400-seconds-is-not-adding-a-day-swift), and a pill reminder that drifts an hour every March is its own bug report.
+
+---
+
+## Then Make the Tray Match
+
+The part that talks to iOS stays small. Remove what no longer belongs, then add what does:
+
+```swift
+import Foundation
+import UserNotifications
+
+func sync(_ plan: [PlannedReminder], calendar: Calendar) async throws {
+    let center = UNUserNotificationCenter.current()
+    let wanted = Set(plan.map(\.id))
+
+    let stale = await center.pendingNotificationRequests()
+        .map(\.identifier)
+        .filter { $0.hasPrefix("dose|") && !wanted.contains($0) }
+    center.removePendingNotificationRequests(withIdentifiers: stale)
+
+    for item in plan {
+        let content = UNMutableNotificationContent()
+        content.title = "Time for your medicine"
+        content.body = item.body
+        content.sound = .default
+
+        let parts = calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute], from: item.date
+        )
+        let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
+        try await center.add(
+            UNNotificationRequest(identifier: item.id, content: content, trigger: trigger)
+        )
+    }
+}
+```
+
+Removing first keeps you under the cap while you work. The prefix check keeps you from deleting your colleague's refill alerts, which is the sort of thing that comes up at lunch.
+
+Don't let two of these run at once with different plans. A launch sync and a "user edited a dose" sync can interleave at every `await`, and wrapping them in an actor won't save you by itself, because [an actor is not a lock](/blog/swift-actor-reentrancy-not-a-lock). Run them one after another, and build the plan at the start of each run.
+
+---
+
+## Who Refills the Tray?
+
+A window only works if something keeps moving it. Your options, from most to least dependable:
+
+1. **The app comes to the foreground.** Sync every time. It's cheap.
+2. **The user changes something.** New dose, edited time, pill marked as taken.
+3. **The user taps an action on a notification.** A "Taken" button gives your app a moment to run, and a moment is enough.
+4. **Background refresh.** Ask for it, enjoy it, don't depend on it. [iOS decides whether it runs](/blog/bgtaskscheduler-background-refresh-actually-runs), and force-quitting the app takes it off the table.
+
+Notice what isn't on the list: the reminder simply appearing. If your app isn't running when a local notification shows up, your code doesn't get called. A user who reads each reminder on the lock screen, takes the pill, and never opens the app is using it *perfectly*. They're also the one whose tray runs dry.
+
+So spend one slot on honesty. When the plan is full, add a final request timed a minute after the last reminder (give its ID the same `dose|` prefix, so `sync` replaces it along with the rest):
+
+> **Reminders are paused.** Open the app to schedule the next ones.
+
+It isn't elegant. But the alternative is an app that goes quiet and lets the user assume there's nothing to take. For a water-drinking app, that's a shrug. For medicine, a visible "I've stopped" beats an invisible one every time.
+
+If you'd like more warning, put it a day *before* the last reminder instead. Either way, every sync pushes it further out, so people who open the app never see it.
+
+---
+
+## Test Day Nine Without Waiting for It
+
+This bug survives because nobody runs a manual test for nine days. But the planner takes `now` and a calendar as parameters, so the test doesn't need patience:
+
+```swift
+import Foundation
+import Testing
+
+@Test func everyDoseGetsAShareOfTheWindow() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "Europe/Berlin"))
+    let now = try #require(calendar.date(from: DateComponents(year: 2027, month: 2, day: 1)))
+
+    let doses = (0..<8).map { Dose(id: "\($0)", name: "Dose \($0)", hour: 8 + $0, minute: 0) }
+    let plan = ReminderPlanner.plan(doses: doses, now: now, calendar: calendar)
+
+    #expect(plan.count == ReminderPlanner.budget)
+    #expect(Set(plan.map(\.body)).count == 8)
+    #expect(plan == plan.sorted { $0.date < $1.date })
+
+    // Nine days later, the window has moved instead of running out.
+    let later = try #require(calendar.date(byAdding: .day, value: 9, to: now))
+    let next = ReminderPlanner.plan(doses: doses, now: later, calendar: calendar)
+    #expect(next.count == ReminderPlanner.budget)
+    #expect(next.allSatisfy { $0.date > later })
+}
+```
+
+If you're still on XCTest, [the migration is friendlier than it looks](/blog/swift-testing-framework-xctest-migration-guide), and this is a nice small file to start with.
+
+---
+
+## What I'd Do Monday
+
+Search your project for `UNNotificationRequest(` and look for a loop around it. If there is one, work out how many requests your heaviest user could create. Not your test account with one reminder: the person with eight medicines, or forty habits, or a calendar that looks like Tetris.
+
+Under 64 forever? Fine, write that down in a comment. Over? Try repeating triggers first, then the window. And if you're wiring up notifications for the first time, the [system frameworks lesson](/learn/working-with-system-frameworks) is a good place to begin.
+
+Then print the pending count somewhere in your debug menu. It's one line, and it's the only place this bug ever shows its face before day nine.
