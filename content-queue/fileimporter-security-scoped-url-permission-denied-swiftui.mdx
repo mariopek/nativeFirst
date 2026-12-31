@@ -1,0 +1,232 @@
+---
+title: "The User Picked the File. Your App Still Can't Read It. .fileImporter Returns a Locked URL."
+description: "SwiftUI's .fileImporter returns a security-scoped URL, so reading it directly can fail with a permission error. How startAccessingSecurityScopedResource works, why a defer next to a Task closes access too early, and how to copy or bookmark picked files safely in Swift."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["SwiftUI", "iOS Development", "Swift", "File Import", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1600908389678-64b54d9cf054?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "Black and white view through an open door into a hotel room with a made bed, a nightstand, and a lamp"
+---
+
+{/*
+SEO keywords: fileImporter permission denied, startAccessingSecurityScopedResource SwiftUI, security-scoped URL iOS,
+"couldn't be opened because you don't have permission to view it", NSCocoaErrorDomain 257, fileImporter Task async,
+UIDocumentPickerViewController asCopy, NSFileCoordinator Swift, bookmarkData iOS withSecurityScope unavailable
+Internal linking plan: swift-defer-scope-not-function-exit (defer timing),
+checked-continuation-double-resume-crash-swift (the continuation wrapper),
+storing-absolute-file-paths-ios-container-uuid (what to save after the copy),
+guard-let-try-optional-swallows-errors-guard-do-catch-pitch (try? hides the error),
+course /learn/working-with-system-frameworks
+No app mention. Evergreen. Behavior is quoted from Apple's docs. Swift is written, not run.
+*/}
+
+A hotel gives you a room number and a key card. The number tells you where the room is. The card gets you in. Nobody confuses the two, except maybe at 1 AM.
+
+SwiftUI's `.fileImporter` hands you both in a single `URL`, and it looks like it only handed you the number. So you walk up to the door and push:
+
+```swift
+.fileImporter(isPresented: $isImporting, allowedContentTypes: [.pdf]) { result in
+    if case .success(let url) = result {
+        document = try? Data(contentsOf: url)
+    }
+}
+```
+
+The user taps Import, finds their PDF, taps it, and the sheet closes. Then nothing happens. The URL is right, the file exists, and the user chose it with their own thumb.
+
+---
+
+## Ask for the Error First
+
+That `try?` is hiding the whole story. I've complained before about [how try? swallows the one thing you needed to know](/blog/guard-let-try-optional-swallows-errors-guard-do-catch-pitch), and this is a perfect example. Swap it for a `do`/`catch` and you'll typically see something like this:
+
+```
+Error Domain=NSCocoaErrorDomain Code=257
+"The file "invoice.pdf" couldn't be opened because you
+don't have permission to view it."
+```
+
+Code 257 is `NSFileReadNoPermissionError`. Not "missing file." Not "bad path." **Your app isn't allowed in.**
+
+That makes sense once you remember where the file lives. Your app runs in a sandbox, and the user's PDF sits outside it: in iCloud Drive, in another app's folder, on some third-party storage provider. Picking it in the system dialog does grant you access, but the grant comes attached to the URL, and you have to switch it on.
+
+Apple's `.fileImporter` page says so in two sentences near the bottom: the dialog provides security-scoped URLs, and you call `startAccessingSecurityScopedResource` to use them. Easy to miss if you stopped reading at the code completion popup.
+
+---
+
+## The Basic Fix
+
+Swipe the card, do your thing, give the card back:
+
+```swift
+let hasScope = url.startAccessingSecurityScopedResource()
+defer {
+    if hasScope { url.stopAccessingSecurityScopedResource() }
+}
+let data = try Data(contentsOf: url)
+```
+
+Two details matter here.
+
+**Balance the calls.** Every `start` that returned `true` needs a matching `stop`. Apple is unusually blunt about what happens otherwise: your app leaks kernel resources, and if enough leak, it loses the ability to add file locations to its sandbox until it's relaunched. That's a lovely bug to receive. "Import works all morning, then stops until I restart."
+
+**`false` doesn't always mean you can't read it.** A file that was never outside your sandbox has no scope to open, so `start` can return `false` on a URL you can read perfectly well. Apple's sample bails out on `false`. I'd rather attempt the read and let it throw, because then I get a real error to show instead of a silent `return`.
+
+That second point also explains why your unit test was green. The test loads a PDF from the test bundle, which your process can already read. No lock on that door, so forgetting the key changes nothing.
+
+---
+
+## The Version That Looks Fixed and Isn't
+
+Now the file gets big, or you want to parse it off the main thread, so you add a `Task`:
+
+```swift
+{ result in
+    guard case .success(let url) = result else { return }
+    let hasScope = url.startAccessingSecurityScopedResource()
+    defer {
+        if hasScope { url.stopAccessingSecurityScopedResource() }
+    }
+
+    Task {
+        document = try await parser.parse(url)   // too late
+    }
+}
+```
+
+This one passes code review. There's a `start`, there's a `stop`, there's even a tidy `defer`.
+
+Read it in the order it runs, though. The closure starts access. It creates the `Task`, which doesn't wait around to finish. The closure ends, so `defer` fires and access stops. *Then* the task gets going and tries to open the file.
+
+You swiped the card, handed it back at reception, and sent a friend upstairs.
+
+`defer` did exactly its job, which is to run when [the scope it's written in ends](/blog/swift-defer-scope-not-function-exit). It has no idea you started something that outlives that scope. And Apple's docs are clear that after the last balanced `stop`, you lose access *immediately*.
+
+**The rule: `start` and `stop` belong in the same function as the read.** Not in the button handler. Not in the view. You can pass the URL along and open it later; the grant travels with the URL value. Just open and close it right where the bytes get read.
+
+---
+
+## Copy First, Think Later
+
+For most apps, the user is *importing*. They want the file in your app, and they don't expect you to keep staring at the original. So the simplest design is to hold the door open just long enough to copy the file into your own container, then do all the slow work on your copy.
+
+```swift
+import Foundation
+
+enum FileImport {
+    /// Blocking. Call it off the main thread.
+    static func copyIntoApp(_ picked: URL, folder: URL) throws -> URL {
+        let hasScope = picked.startAccessingSecurityScopedResource()
+        defer {
+            if hasScope { picked.stopAccessingSecurityScopedResource() }
+        }
+
+        // One folder per import, so two files named "scan.pdf" never collide.
+        let home = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let destination = home.appending(path: picked.lastPathComponent)
+
+        var coordinationError: NSError?
+        var copyResult: Result<Void, Error> = .success(())
+
+        NSFileCoordinator().coordinate(
+            readingItemAt: picked, options: [], error: &coordinationError
+        ) { readableURL in
+            copyResult = Result {
+                try FileManager.default.copyItem(at: readableURL, to: destination)
+            }
+        }
+
+        if let coordinationError { throw coordinationError }
+        try copyResult.get()
+        return destination
+    }
+}
+```
+
+`NSFileCoordinator` looks like a visitor from 2011, because it is one. It still earns its place. Apple's document picker docs say to *always* use file coordinators for external documents. Another process might be writing that file right now, and a file in iCloud Drive may not be fully on the phone yet. A coordinated read gives the file's provider a chance to get it ready.
+
+Note the URL *inside* the closure. Use that one, not `picked`. The coordinator may hand you a different location.
+
+There are also two separate ways to fail, which is why there are two error checks. If coordination fails, your closure never runs. Check only `copyResult` and you'd report a triumphant success with no file.
+
+---
+
+## Keep the Wait Off the Main Thread
+
+That "chance to get it ready" can mean downloading 80 MB over hotel Wi-Fi, and `coordinate` blocks its thread the whole time. On the main thread that's a frozen app. I wouldn't park it on Swift's small pool of concurrency threads either, so this is one of the few places I still reach for a plain queue:
+
+```swift
+extension FileImport {
+    static func importFile(_ picked: URL, folder: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    try copyIntoApp(picked, folder: folder)
+                })
+            }
+        }
+    }
+}
+```
+
+One `resume`, one path, so [the double-resume crash](/blog/checked-continuation-double-resume-crash-swift) can't happen. The view gets boring, which is what you want from a view:
+
+```swift
+.fileImporter(isPresented: $isImporting, allowedContentTypes: [.pdf]) { result in
+    Task {
+        do {
+            let picked = try result.get()
+            isCopying = true
+            defer { isCopying = false }
+            importedFile = try await FileImport.importFile(
+                picked,
+                folder: .documentsDirectory.appending(path: "Imports")
+            )
+        } catch {
+            importError = error.localizedDescription
+        }
+    }
+}
+```
+
+This time the `defer` is inside the `Task`, where it waits for the work to finish. And do show a spinner for `isCopying`. Otherwise the user stares at an unchanged screen and imports the same PDF four times.
+
+When you save the result, store the part of the path below Documents, not the full URL. [The container path changes](/blog/storing-absolute-file-paths-ios-container-uuid), and that's a whole different morning ruined.
+
+In UIKit you can skip some of this: `UIDocumentPickerViewController(forOpeningContentTypes:asCopy:)` with `asCopy: true` gives you a copy to begin with. Move it somewhere permanent before you rely on it.
+
+---
+
+## When a Copy Is the Wrong Answer
+
+A text editor shouldn't copy. If someone opens `notes.md` from iCloud Drive, they expect edits to land in *that* file. Same for an app that works on a whole folder.
+
+Then you need access again after relaunch, and saving the URL won't do it. Apple says it plainly: don't save the URLs the picker gives you, save a bookmark. The number survives as text; the key card doesn't.
+
+```swift
+func makeBookmark(for picked: URL) throws -> Data {
+    let hasScope = picked.startAccessingSecurityScopedResource()
+    defer {
+        if hasScope { picked.stopAccessingSecurityScopedResource() }
+    }
+    return try picked.bookmarkData()
+}
+```
+
+You need the scope open while creating the bookmark, too. Next launch, resolve it with `URL(resolvingBookmarkData:bookmarkDataIsStale:)`, call `start` on the result, and make a fresh bookmark if it came back stale.
+
+One trap: the picker docs tell you to pass the `.withSecurityScope` option. That's for sandboxed Mac apps. In an iOS target it won't compile, and the plain call above is the one you want.
+
+---
+
+## Test It Like a Stranger's Phone
+
+Your bundled fixture can't catch any of this, so do one manual pass on a real device. If [system frameworks and their permission rules](/learn/working-with-system-frameworks) are new to you, this is a good one to practice on:
+
+1. Pick a file from iCloud Drive that isn't downloaded yet. Look for the little cloud icon.
+2. Pick one from another app's folder in Files.
+3. Pick the same file twice.
+4. Turn on Airplane Mode and repeat step 1. You should see an error message, not a spinner that outlives the battery.
+
+Then search your project for `startAccessingSecurityScopedResource`. For each hit, find the line that reads the file. If there's a `Task {` between them, you know what to fix on Monday.
