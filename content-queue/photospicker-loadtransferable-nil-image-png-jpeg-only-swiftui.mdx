@@ -1,0 +1,277 @@
+---
+title: "PhotosPicker Returned nil and Called It a Success. SwiftUI's Image Only Imports PNG and JPEG."
+description: "loadTransferable(type: Image.self) can come back nil without throwing, because SwiftUI's Image only supports PNG and JPEG through Transferable. How to load any photo with a custom Transferable type, tell nil from a real failure, avoid showing the wrong photo, and send the right MIME type when you upload."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["SwiftUI", "iOS Development", "Swift", "PhotosPicker", "Debugging"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1453828423292-392a660a502f?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "An open wooden box filled with old black and white family photographs"
+---
+
+{/*
+SEO keywords: PhotosPicker loadTransferable returns nil, PhotosPickerItem Image.self nil, SwiftUI PhotosPicker HEIC,
+Image Transferable PNG JPEG only, custom Transferable DataRepresentation importedContentType image,
+preferredItemEncoding compatible, PhotosPicker upload MIME type, PhotosPicker wrong photo race task id
+Internal linking plan: guard-let-try-optional-swallows-errors-guard-do-catch-pitch (try? hides the reason),
+swiftui-image-downsampling-decode-cost (decode at display size),
+swiftui-task-id-vs-onchange-cancellation-race (task(id:) for the selection),
+swiftui-task-cancellation-isnt-automatic (check after the await),
+course /learn/swiftui-in-practice-07-ui-state-modeling
+No app mention. Evergreen. Format support and nil behavior are quoted from Apple's docs. Swift is written, not run.
+*/}
+
+In *Back to the Future*, Marty carries a photo of his family, and his siblings slowly vanish from it. No alarm, no error message. The picture just has fewer people in it every time he looks.
+
+That's a decent model of the average `PhotosPicker` bug. Someone picks a photo, the sheet closes, and your profile screen shows the gray placeholder it showed before. Nothing crashed. Nothing threw. Here's the code that does it, and it's the code most of us write first:
+
+```swift
+.onChange(of: selection) { _, item in
+    Task {
+        avatar = try? await item?.loadTransferable(type: Image.self)
+    }
+}
+```
+
+There are three separate problems in that one line in the middle, and the nastiest one isn't an error at all.
+
+---
+
+## You Didn't Get a Photo. You Got a Placeholder.
+
+`PhotosPickerItem` isn't an image. Apple's docs call the selection results "placeholder objects," and the word is accurate: you're holding a reference to something in the library, which may not even be on the phone yet if iCloud Photos moved the original to the cloud.
+
+To get pixels, you ask the item to load itself **as a type**. And the type you name decides which file formats you'll accept.
+
+That's where `Image.self` bites. Apple's `PhotosPicker` page spells it out: `Image` supports only PNG and JPEG through its `Transferable` conformance. For anything else, you're told to write your own type.
+
+Meanwhile, iPhones have been shooting HEIC by default for years, and a photo library also collects WebP files, GIFs, RAW shots, and whatever that one friend exports from their camera.
+
+The picker softens this. It has an encoding policy, `preferredItemEncoding`, and the default, `.automatic`, lets the system choose the best encoding, which can mean converting for you. So I won't tell you every HEIC fails, because plenty won't. **That's what makes it a bad bug.** It works in the simulator, it works with your screenshots, and it fails for a subset of photos belonging to people who aren't you.
+
+---
+
+## nil Means "No," Not "Oops"
+
+`loadTransferable` has three outcomes, not two:
+
+- **A value.** It worked.
+- **A thrown error.** The load was attempted and broke. Apple's own example is an iCloud download with no network.
+- **`nil`, with no error.** The item has no content type your type can import.
+
+The last one is the system saying "I understood the request, and the answer is no." Technically a success. It's the restaurant that seats you, hands you a menu, and then mentions the kitchen's closed.
+
+Now look at `try?` again. It turns the thrown error into `nil` as well, and since Swift 5 it flattens the optionals together. So "you're offline, try again" and "this format will never work" arrive as the same empty value. I've complained about [`try?` eating the reason](/blog/guard-let-try-optional-swallows-errors-guard-do-catch-pitch) before, and this is a textbook case, because the two situations need opposite advice. One user should retry. The other can retry until retirement.
+
+When you're chasing one of these, log what the item says it can be:
+
+```swift
+print(item.supportedContentTypes.map(\.identifier))
+```
+
+The list runs from most preferred to least. If there's no `public.png` or `public.jpeg` in it, you've found your `nil`.
+
+---
+
+## Ask for Any Image, Not Two Kinds
+
+The fix is a small type that accepts `.image`, the parent of all those formats, and does the decoding itself:
+
+```swift
+import CoreTransferable
+import ImageIO
+import UIKit
+import UniformTypeIdentifiers
+
+enum PhotoImportError: Error {
+    case undecodable
+}
+
+struct PickedPhoto: Transferable {
+    let image: UIImage
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .image) { data in
+            try PickedPhoto(data: data, maxPixelSize: 1_024)
+        }
+    }
+
+    init(data: Data, maxPixelSize: Int) throws {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+
+        guard
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else {
+            throw PhotoImportError.undecodable
+        }
+
+        image = UIImage(cgImage: cgImage)
+    }
+}
+```
+
+Apple's sample project does the same thing with `UIImage(data:)`, and that's fine too. I went through ImageIO because a picked photo can be 48 megapixels and an avatar is the size of a coin. [Decoding at the size you'll show](/blog/swiftui-image-downsampling-decode-cost) costs a few more lines and saves a silly amount of memory.
+
+The `WithTransform` option matters as well. It applies the photo's orientation flag, so portrait shots don't come out lying on their side.
+
+If your project uses main-actor isolation by default, mark the type `nonisolated`. Decoding is exactly the work you don't want on the main thread.
+
+---
+
+## The Other Bug: Yesterday's Photo Wins
+
+Back to the original snippet. `onChange` starts a new `Task` per selection, and nobody cancels the old one.
+
+So the user picks a large photo that has to come down from iCloud, gets impatient, and picks a small local one. The small one loads first and appears. Then the big one finishes and replaces it. The user is now looking at the photo they changed their mind about.
+
+`.task(id:)` fixes half of that by [cancelling the previous load](/blog/swiftui-task-id-vs-onchange-cancellation-race) when the selection changes. The other half is yours: cancellation is a request, so [check for it after the await](/blog/swiftui-task-cancellation-isnt-automatic) before touching state.
+
+```swift
+import PhotosUI
+import SwiftUI
+
+struct AvatarPicker: View {
+    enum Phase {
+        case empty
+        case loading
+        case loaded(UIImage)
+        case unsupported
+        case failed
+    }
+
+    @State private var selection: PhotosPickerItem?
+    @State private var phase: Phase = .empty
+    @State private var attempt = 0
+
+    private struct LoadID: Equatable {
+        let item: PhotosPickerItem?
+        let attempt: Int
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            content
+                .frame(width: 120, height: 120)
+
+            PhotosPicker("Choose Photo", selection: $selection, matching: .images)
+        }
+        .task(id: LoadID(item: selection, attempt: attempt)) {
+            await load()
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch phase {
+        case .empty:
+            Image(systemName: "person.crop.circle")
+                .resizable()
+        case .loading:
+            ProgressView()
+        case .loaded(let image):
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 120, height: 120)
+                .clipShape(.circle)
+        case .unsupported:
+            Text("We can't read this file. Try a different photo.")
+        case .failed:
+            Button("Couldn't load it. Try again") { attempt += 1 }
+        }
+    }
+
+    private func load() async {
+        guard let selection else {
+            phase = .empty
+            return
+        }
+
+        phase = .loading
+
+        do {
+            let photo = try await selection.loadTransferable(type: PickedPhoto.self)
+            guard !Task.isCancelled else { return }
+            phase = photo.map { .loaded($0.image) } ?? .unsupported
+        } catch {
+            guard !Task.isCancelled else { return }
+            phase = .failed
+        }
+    }
+}
+```
+
+The `attempt` counter is there because retrying the same photo doesn't change the selection, so `.task(id:)` would have no reason to run again. Bump a number, get a new ID, get a new load.
+
+And yes, five cases for a profile picture. I resisted it too. But "blank" was doing the work of three different situations, and the user could only see one of them. If that trade feels familiar, the [UI state modeling lesson](/learn/swiftui-in-practice-07-ui-state-modeling) is entirely about it.
+
+One simplification worth naming: an undecodable file throws, so it lands in `.failed` with a retry button that won't help. If corrupted files are common for your users, catch `PhotoImportError` separately.
+
+---
+
+## Uploading Is a Different Question
+
+Displaying the photo is solved. Sending the original to a server brings the format problem back in a new outfit, because now your *backend* has opinions.
+
+The classic mistake is loading `Data.self` and labeling it `image/jpeg` because, come on, it's a photo. If the bytes are HEIC, you've just uploaded a mislabeled file that looks fine on your Mac and breaks somewhere downstream.
+
+Don't guess. Ask the bytes:
+
+```swift
+func mimeType(of data: Data) -> String? {
+    guard
+        let source = CGImageSourceCreateWithData(data as CFData, nil),
+        let identifier = CGImageSourceGetType(source)
+    else { return nil }
+
+    return UTType(identifier as String)?.preferredMIMEType
+}
+```
+
+If the server only speaks JPEG, you have two options. Pass `preferredItemEncoding: .compatible` to the picker, which asks for the most compatible encoding even if that means transcoding. Or take the `UIImage` you already decoded and call `jpegData(compressionQuality:)`.
+
+I like the second for anything public. Original files can carry metadata, including where the photo was taken, and nobody choosing an avatar is thinking about GPS coordinates. Re-encoding a freshly decoded image leaves that behind, and you get a smaller upload out of it.
+
+---
+
+## Test It With a Bad Photo
+
+The picker itself is awkward to unit test, but the decoding isn't, since it's just an initializer that takes `Data`:
+
+```swift
+import Testing
+import UIKit
+
+@Test func largePhotosAreScaledDown() throws {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let png = UIGraphicsImageRenderer(size: CGSize(width: 3_000, height: 2_000), format: format)
+        .pngData { context in
+            UIColor.orange.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 3_000, height: 2_000))
+        }
+
+    let photo = try PickedPhoto(data: png, maxPixelSize: 1_024)
+
+    #expect(max(photo.image.size.width, photo.image.size.height) <= 1_024)
+}
+
+@Test func garbageThrowsInsteadOfVanishing() {
+    #expect(throws: PhotoImportError.self) {
+        try PickedPhoto(data: Data("not a photo".utf8), maxPixelSize: 1_024)
+    }
+}
+```
+
+Then do the manual pass on a real phone, with a photo library that has some history in it. A camera shot, a screenshot, a WebP saved from the web, a RAW file if you have one. Finish with an iCloud-only photo in airplane mode. That's five taps, and it covers most of what your users will find for you otherwise.
+
+---
+
+The one-line version wasn't wrong, exactly. It asked for two file formats, threw away the reason when it didn't get one, and let old requests overwrite new ones. All of that fit in a single `try?`.
+
+**When an API returns an optional *and* throws, those are two different answers.** Read both, or your users will end up like Marty, staring at a picture and wondering where everybody went.
