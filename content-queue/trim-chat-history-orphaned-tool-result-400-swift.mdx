@@ -1,0 +1,266 @@
+---
+title: "You Trimmed the Chat History to Save Tokens. Now Every Message Comes Back as a 400."
+description: "Keeping the last 20 messages works until the cut lands between a tool call and its result. Then the LLM API rejects the request, and every retry after it. Why suffix(20) breaks tool-using chats, how to trim by whole exchanges in Swift, what to do when one exchange is too big, and the thinking-block trap waiting behind the first fix."
+pubDate: PUBDATE_PLACEHOLDER
+tags: ["LLM", "AI", "Agents", "Context Engineering", "Swift"]
+author: "NativeFirst Team"
+coverImage: "https://images.unsplash.com/photo-1503792501406-2c40da09e1e2?w=1600&q=85&auto=format&fit=crop"
+coverImageAlt: "A worn pair of old metal scissors, half open, against a black background"
+---
+
+{/*
+SEO keywords: tool_use ids were found without tool_result blocks immediately after, trim chat history LLM,
+orphaned tool_result 400 error, sliding window conversation history tool calls, truncate messages array Claude API,
+context window management Swift, LLM chat history token budget, thinking block bound to a different conversation,
+context editing clear tool results, agent message history pairing
+Internal linking plan: context-rot-ai-coding-agents-swift-codebase-2026 (why trim at all),
+changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input (why not trim every turn),
+agent-tool-retry-double-side-effects-idempotency (what a forgotten tool result costs),
+llm-json-output-truncated-max-tokens-validate-repair (same class of blind cut),
+course /learn/debugging-with-ai
+No app mention. Evergreen: beta header names avoided, docs linked instead.
+Sources: Anthropic docs (handle-tool-calls, context-editing, preserved-thinking, compaction). Swift written, not run.
+*/}
+
+There's an old editing-room mistake where you trim a scene for time and accidentally cut the question but keep the answer. A detective turns to the camera, says "Eleven thirty, by the river," and the scene ends. Nobody asked him anything. The audience is confused.
+
+An LLM API in the same position doesn't get confused. It returns a 400.
+
+If your chat feature uses tools, and you keep the conversation short with something like `messages.suffix(20)`, you have this bug. It just hasn't landed on the right message yet.
+
+---
+
+## The One-Liner Everybody Writes
+
+Chat-style APIs are stateless. You send the whole conversation every time, so it grows every turn, and at some point you decide to do something about that. Good instinct. Long histories cost money, and they [make the model worse at finding what matters](/blog/context-rot-ai-coding-agents-swift-codebase-2026).
+
+So you write this:
+
+```swift
+let recent = Array(history.suffix(20))
+```
+
+For a plain text chat, it's fine. Crude, but fine. Then you add tools, and one line of "what's the status of invoice 1042?" turns into four messages:
+
+1. **user**: the question
+2. **assistant**: a `tool_use` block, id `toolu_01`
+3. **user**: a `tool_result` block pointing at `toolu_01`
+4. **assistant**: the actual answer
+
+Messages 2 and 3 are a pair. They only mean something together. And `suffix(20)` doesn't know that, because it counts messages, and a message count has no idea what a pair is.
+
+The day message 2 falls off the front and message 3 doesn't, your history opens with an answer to a question nobody asked.
+
+---
+
+## Why It Fails Forever, Not Once
+
+Anthropic's docs are blunt about the rule: tool results have to [come immediately after the tool calls they answer](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls), with nothing in between. Break the pair from the other side and you get the error many of us have pasted into a search box, the one complaining that `tool_use` ids were found without `tool_result` blocks immediately after. OpenAI's chat format has the same constraint in different clothes: a `tool` message has to follow an assistant message that made the call.
+
+What makes this one nasty is the timing.
+
+**It depends on the shape of the conversation.** Your test chats are six messages long. They never reach the cut. The users who do reach it are the ones who like your app enough to have a long conversation with it.
+
+**And it doesn't heal.** The request is invalid, not unlucky, so your retry logic sends the same broken array again and gets the same 400. The user types "hello?" and depending on how your cut moves, that might fail too. From the outside, the chat just died.
+
+It's a cousin of [cutting JSON off at max_tokens](/blog/llm-json-output-truncated-max-tokens-validate-repair). A length limit was applied to something with structure, by code that couldn't see the structure.
+
+---
+
+## Cut Between Exchanges
+
+The fix is to stop trimming messages and start trimming **exchanges**. An exchange starts when a human says something and runs until just before the human says the next thing. Every tool call, result and intermediate thought in the middle belongs to it.
+
+Here's a small model of a conversation. Yours will have more cases, but the shape is what matters:
+
+```swift
+enum Role { case user, assistant }
+
+enum Block: Equatable {
+    case text(String)
+    case thinking(String, signature: String)
+    case toolUse(id: String, name: String, input: String)
+    case toolResult(id: String, content: String)
+}
+
+struct Message: Equatable {
+    var role: Role
+    var blocks: [Block]
+
+    var toolUseIDs: Set<String> {
+        Set(blocks.compactMap { block -> String? in
+            guard case .toolUse(let id, _, _) = block else { return nil }
+            return id
+        })
+    }
+
+    var toolResultIDs: Set<String> {
+        Set(blocks.compactMap { block -> String? in
+            guard case .toolResult(let id, _) = block else { return nil }
+            return id
+        })
+    }
+
+    /// A human turn. Tool results also travel as `user`, so the role alone isn't enough.
+    var startsExchange: Bool {
+        role == .user && toolResultIDs.isEmpty
+    }
+}
+```
+
+`startsExchange` is the whole trick. In this format, **tool results are sent with the `user` role**, so "cut at the next user message" looks correct and is still wrong. You need a user message that isn't carrying results.
+
+Grouping and trimming are then short:
+
+```swift
+func exchanges(in history: [Message]) -> [[Message]] {
+    var groups: [[Message]] = []
+    for message in history {
+        if message.startsExchange || groups.isEmpty {
+            groups.append([message])
+        } else {
+            groups[groups.count - 1].append(message)
+        }
+    }
+    return groups
+}
+
+func trimmed(
+    _ history: [Message],
+    budget: Int,
+    cost: (Message) -> Int
+) -> [Message] {
+    var kept: [[Message]] = []
+    var total = 0
+
+    for group in exchanges(in: history).reversed() {
+        let groupCost = group.reduce(0) { $0 + cost($1) }
+        if !kept.isEmpty && total + groupCost > budget { break }
+        kept.append(group)
+        total += groupCost
+    }
+    return kept.reversed().flatMap { $0 }
+}
+```
+
+It walks backward from the newest exchange and stops when the next one won't fit. The newest exchange always survives, even if it's over budget on its own, because sending nothing is not a strategy.
+
+`cost` is a closure on purpose. A rough bytes-divided-by-four estimate is enough to decide where to cut. Use the provider's token counting endpoint if you need to be precise.
+
+---
+
+## When One Exchange Is the Whole Problem
+
+Agents ruin this tidy picture. A user types one sentence, the agent makes forty tool calls, and your history is a single exchange with nothing to cut.
+
+Here you shrink what's inside the pairs and leave the pairs alone. Old results get replaced with a short note:
+
+```swift
+func clearingOldResults(in history: [Message], keepingLast keep: Int) -> [Message] {
+    var remaining = keep
+    var result = history
+
+    for m in result.indices.reversed() {
+        for b in result[m].blocks.indices.reversed() {
+            guard case .toolResult(let id, _) = result[m].blocks[b] else { continue }
+            if remaining > 0 {
+                remaining -= 1
+            } else {
+                result[m].blocks[b] = .toolResult(
+                    id: id,
+                    content: "[Old result cleared. Call the tool again if you need it.]"
+                )
+            }
+        }
+    }
+    return result
+}
+```
+
+The structure stays valid, and the model can still see *that* it called the tool, which matters. An agent that forgets it already sent the email [will cheerfully send it again](/blog/agent-tool-retry-double-side-effects-idempotency). For tools with side effects, I'd skip the clearing entirely. "Sent, id 8841" is very cheap insurance.
+
+Before you build this yourself, check whether your provider already has it. Anthropic's API offers [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing), which clears old tool results on the server while your app keeps the full history, and [compaction](https://platform.claude.com/docs/en/build-with-claude/compaction), which swaps older turns for a summary. Both are in beta as I write this.
+
+---
+
+## The Trap Behind the Fix
+
+So you trim by exchange, every pair is intact, and you get a *different* 400. This one says a thinking block is bound to a different conversation.
+
+On recent Claude models, a thinking block is [tied to everything that came before it](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): the system prompt, the tools, every earlier message. Drop the oldest exchange and you've changed what came before all the thinking you kept. Same goes for rewriting an old tool result.
+
+The documented way out, if you do your own trimming, is to remove the thinking from the turns you keep:
+
+```swift
+func removingThinking(from history: [Message]) -> [Message] {
+    history.compactMap { message in
+        var copy = message
+        copy.blocks.removeAll { if case .thinking = $0 { true } else { false } }
+        return copy.blocks.isEmpty ? nil : copy
+    }
+}
+```
+
+If you also store redacted thinking blocks, they go too. There's an API setting that drops the invalid blocks for you, but the docs position it as a recovery tool, not something to leave on so you never have to look.
+
+You're throwing away reasoning the model could have built on, so this has a price. Which leads to the rule I'd tape to the monitor: **trim rarely, and trim a lot.** Wait until you're over a high mark, then cut down to a much lower one. Trim one exchange per turn and you pay that price every turn, plus you [invalidate the prompt cache](/blog/changing-agent-rules-mid-session-breaks-prompt-cache-gemini-system-input) every turn, which can easily cost more than the tokens you saved.
+
+Do it when a new human message arrives, too, never in the middle of a tool loop.
+
+---
+
+## Test the Cut, Not the Chat
+
+You'll never find this by chatting with your own app. But it's a lovely thing to test, because the rule is simple enough to write down:
+
+```swift
+func pairingProblems(in messages: [Message]) -> [String] {
+    var problems: [String] = []
+    for (i, message) in messages.enumerated() {
+        let previousCalls = i > 0 ? messages[i - 1].toolUseIDs : []
+        let nextResults = i + 1 < messages.count ? messages[i + 1].toolResultIDs : []
+
+        for id in message.toolResultIDs.subtracting(previousCalls) {
+            problems.append("result \(id) at \(i) has no call before it")
+        }
+        for id in message.toolUseIDs.subtracting(nextResults) {
+            problems.append("call \(id) at \(i) has no result after it")
+        }
+    }
+    return problems
+}
+```
+
+Then build one conversation with tools in it and cut it at **every** possible size:
+
+```swift
+import Testing
+
+private let sample: [Message] = (0..<5).flatMap { n in
+    [
+        Message(role: .user, blocks: [.text("Status of invoice \(n)?")]),
+        Message(role: .assistant, blocks: [.toolUse(id: "t\(n)", name: "get_invoice", input: "{}")]),
+        Message(role: .user, blocks: [.toolResult(id: "t\(n)", content: "paid")]),
+        Message(role: .assistant, blocks: [.text("Invoice \(n) is paid.")]),
+    ]
+}
+
+@Test(arguments: 0...20)
+func everyCutKeepsPairsIntact(budget: Int) {
+    let result = trimmed(sample, budget: budget, cost: { _ in 1 })
+    #expect(pairingProblems(in: result).isEmpty)
+    #expect(result.first?.startsExchange == true)
+}
+```
+
+Swap in `Array(sample.suffix(budget))` and work it through by hand: with four messages per exchange, one cut point in four orphans a result, and two more drop you into the middle of an exchange with the question missing. Only one in four is clean. It was never a rare bug. You just hadn't reached the cut yet.
+
+I'd run `pairingProblems` in debug builds right before each request as well. A log line that says "result t3 at 0 has no call before it" beats pasting a 400 [into an assistant and hoping](/learn/debugging-with-ai).
+
+---
+
+## Monday Morning
+
+Search your project for `suffix(`, `removeFirst(` and `dropFirst(` anywhere near the word "messages". If you find one and the chat has tools, you've found the bug.
+
+A conversation looks like an array, which is why we keep treating it like one. It's closer to a script. You can cut scenes. You can't cut half of one.
